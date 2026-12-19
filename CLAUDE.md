@@ -31,7 +31,8 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   to every timestamp sent, which also hides a wrong time zone on the FX9600.
 - Antenna power: `antenna.power.dbm` sets every antenna (nearest step of the reader's power table, logged
   at connect). Not set = the reader's own setting.
-- Inventory runs with tag report trigger 1 (every read reported at once). Timestamp order: SeenTime UTC
+- Inventory uses the reader's default reporting. `inventory.reportEveryTag=true` (tag report trigger 1) made
+  3.0.3 read nothing on the FX9600 - do not make it the default. Timestamp order: SeenTime UTC
   (as UTC or local), then SeenTime uptime (unit and offset calibrated), then processing time. The first 5
   reads after connect are dumped to the log ("Timestamp diagnostics"); STATUS shows maxDelayMs and maxBatch.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
@@ -50,7 +51,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.2.txt` (folder `package_input_3.0.2`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.3.txt` (folder `package_input_3.0.3`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

@@ -29,6 +29,9 @@ final class Config
     // A tag departs when it has not been read for this long (FX9500: about 2 s).
     public long departTimeoutMs = 2000;
 
+    // Start inventory with tag report trigger 1 (experimental: 3.0.2 read nothing with it on the FX9600).
+    public boolean reportEveryTag = false;
+
     // Transmit power of every antenna in dBm. NaN = leave the reader's own setting.
     public double antennaPowerDbm = Double.NaN;
 
@@ -89,6 +92,7 @@ final class Config
         this.departTimeoutMs = Math.max(100, integer(p, "tag.depart.timeoutMs", (int) this.departTimeoutMs));
         this.tagDbMaxTags = Math.max(100, integer(p, "tag.db.maxTags", this.tagDbMaxTags));
         this.timeZone = str(p, "time.zone", "");
+        this.reportEveryTag = Boolean.parseBoolean(str(p, "inventory.reportEveryTag", "false"));
         String pw = str(p, "antenna.power.dbm", "");
         if (!pw.isEmpty())
         {
@@ -141,7 +145,7 @@ public class ZebraGate
     // A reader timestamp further than this from the FX9600's own clock is not trusted.
     private static final long READER_TIME_MAX_SKEW_MS = 10000;
 
-    static final String VERSION = "3.0.2";
+    static final String VERSION = "3.0.3";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -1618,7 +1622,7 @@ public class ZebraGate
         // Report every tag read at once (tag report trigger 1), so that reads are not held in the
         // reader's buffer. If the reader refuses, fall back to its default reporting.
         boolean started = false;
-        try
+        if (config.reportEveryTag) try
         {
             TriggerInfo ti = new TriggerInfo();
             ti.StartTrigger.setTriggerType(START_TRIGGER_TYPE.START_TRIGGER_TYPE_IMMEDIATE);
@@ -1635,6 +1639,7 @@ public class ZebraGate
         if (!started)
         {
             r.Actions.Inventory.perform();
+            printMessage("Inventory started with the reader's default reporting");
         }
         this.timeDiagLeft = 5;
         // Assume running; only an INVENTORY_STOP_EVENT turns this off.
