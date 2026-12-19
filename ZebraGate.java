@@ -29,6 +29,9 @@ final class Config
     // A tag departs when it has not been read for this long (FX9500: about 2 s).
     public long departTimeoutMs = 2000;
 
+    // Transmit power of every antenna in dBm. NaN = leave the reader's own setting.
+    public double antennaPowerDbm = Double.NaN;
+
     // Largest number of tags kept in the tag database between two tag.db.get_and_purge() calls.
     public int tagDbMaxTags = 20000;
 
@@ -86,6 +89,18 @@ final class Config
         this.departTimeoutMs = Math.max(100, integer(p, "tag.depart.timeoutMs", (int) this.departTimeoutMs));
         this.tagDbMaxTags = Math.max(100, integer(p, "tag.db.maxTags", this.tagDbMaxTags));
         this.timeZone = str(p, "time.zone", "");
+        String pw = str(p, "antenna.power.dbm", "");
+        if (!pw.isEmpty())
+        {
+            try
+            {
+                this.antennaPowerDbm = Double.parseDouble(pw.replace(',', '.'));
+            }
+            catch (NumberFormatException e)
+            {
+                System.out.println("WARNING: could not parse antenna.power.dbm='" + pw + "', the reader's own power is used");
+            }
+        }
         this.pingRequiresReader = Boolean.parseBoolean(str(p, "ping.requiresReader", "true"));
         this.simTags = str(p, "sim.tags", "");
         this.logDir = str(p, "log.dir", this.logDir);
@@ -126,7 +141,7 @@ public class ZebraGate
     // A reader timestamp further than this from the FX9600's own clock is not trusted.
     private static final long READER_TIME_MAX_SKEW_MS = 10000;
 
-    static final String VERSION = "3.0.0";
+    static final String VERSION = "3.0.1";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -1388,10 +1403,88 @@ public class ZebraGate
             printMessage("WARNING: could not enable reader timestamps (TagStorageSettings): " + t);
         }
 
+        applyAntennaPower(r);
+
         // Add listener that only wakes up the main thread
         r.Events.addEventsListener(this.eventsHandler);
 
         return r;
+    }
+
+    /**
+     * Sets the transmit power of every antenna to antenna.power.dbm (the nearest value the reader
+     * supports). The reader gives its power table in 1/100 dBm (e.g. 1000 = 10.00 dBm).
+     * Failure is logged only: the reader keeps its own power.
+     */
+    private void applyAntennaPower(RFIDReader r)
+    {
+        int[] table;
+        try
+        {
+            table = r.ReaderCapabilities.getTransmitPowerLevelValues();
+        }
+        catch (Throwable t)
+        {
+            printMessage("WARNING: could not read the transmit power table: " + t);
+            return;
+        }
+        if (table == null || table.length == 0)
+        {
+            printMessage("WARNING: reader gave an empty transmit power table");
+            return;
+        }
+        double scale = table[table.length - 1] > 100 ? 100.0 : 1.0;
+        printMessage("Transmit power range " + (table[0] / scale) + " - " + (table[table.length - 1] / scale) + " dBm, "
+            + table.length + " steps");
+
+        if (Double.isNaN(config.antennaPowerDbm))
+        {
+            logAntennaPower(r, table, scale, "reader's own setting (antenna.power.dbm not set)");
+            return;
+        }
+
+        int best = 0;
+        for (int i = 1; i < table.length; i++)
+        {
+            if (Math.abs(table[i] / scale - config.antennaPowerDbm) < Math.abs(table[best] / scale - config.antennaPowerDbm))
+            {
+                best = i;
+            }
+        }
+
+        try
+        {
+            for (short id : r.Config.Antennas.getAvailableAntennas())
+            {
+                Antennas.AntennaRfConfig rf = r.Config.Antennas.getAntennaRfConfig(id);
+                rf.setTransmitPowerIndex(best);
+                r.Config.Antennas.setAntennaRfConfig(id, rf);
+            }
+            logAntennaPower(r, table, scale, "set from antenna.power.dbm=" + config.antennaPowerDbm);
+        }
+        catch (Throwable t)
+        {
+            printMessage("WARNING: could not set antenna power to " + (table[best] / scale) + " dBm: " + t);
+        }
+    }
+
+    private void logAntennaPower(RFIDReader r, int[] table, double scale, String source)
+    {
+        try
+        {
+            StringBuilder sb = new StringBuilder();
+            for (short id : r.Config.Antennas.getAvailableAntennas())
+            {
+                int idx = r.Config.Antennas.getAntennaRfConfig(id).getTransmitPowerIndex();
+                sb.append(" antenna ").append(id).append('=')
+                    .append(idx >= 0 && idx < table.length ? String.valueOf(table[idx] / scale) : "index " + idx).append(" dBm");
+            }
+            printMessage("Transmit power:" + sb + " (" + source + ")");
+        }
+        catch (Throwable t)
+        {
+            printMessage("WARNING: could not read antenna power: " + t);
+        }
     }
 
     private void startInventory(RFIDReader r) throws InvalidUsageException, OperationFailureException
@@ -1833,6 +1926,7 @@ public class ZebraGate
             + ", reader: " + config.hostIp + ":" + config.hostPort
             + ", depart timeout " + config.departTimeoutMs + " ms"
             + ", time zone " + app.zone
+            + ", antenna power " + (Double.isNaN(config.antennaPowerDbm) ? "reader's own" : config.antennaPowerDbm + " dBm")
             + ", filter: " + (config.rawPrefix.isEmpty() && config.rawLengthMin == 0 && config.rawLengthMax == 0
                 ? "none" : "prefix='" + config.rawPrefix + "' length " + config.rawLengthMin + "-" + config.rawLengthMax));
 

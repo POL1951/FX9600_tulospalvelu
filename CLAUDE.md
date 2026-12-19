@@ -29,6 +29,8 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   within 10 s of the FX9600 clock (as UTC or as local time), processing time is used; the STATUS log line
   shows which. `info.time=` does not set the FX9600 clock: the difference is kept (`clockOffsetMs`) and added
   to every timestamp sent, which also hides a wrong time zone on the FX9600.
+- Antenna power: `antenna.power.dbm` sets every antenna (nearest step of the reader's power table, logged
+  at connect). Not set = the reader's own setting.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -45,7 +47,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.0.txt` (folder `package_input_3.0.0`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.1.txt` (folder `package_input_3.0.1`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
