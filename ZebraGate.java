@@ -141,7 +141,7 @@ public class ZebraGate
     // A reader timestamp further than this from the FX9600's own clock is not trusted.
     private static final long READER_TIME_MAX_SKEW_MS = 10000;
 
-    static final String VERSION = "3.0.1";
+    static final String VERSION = "3.0.2";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -253,6 +253,11 @@ public class ZebraGate
     // How reader timestamps are interpreted; decided from the first reads. Main thread only.
     private String readerTimeMode = "unknown";
     private long readerTimeFallbacks = 0;
+    // Raw timestamps of the first reads after each connect are written to the log.
+    private int timeDiagLeft = 0;
+    // Largest delay from reader timestamp to processing, and largest getReadTags batch, since the last STATUS.
+    private long maxDelayMs = 0;
+    private int maxBatch = 0;
 
     private volatile boolean isInventoryRunning = false;
     private volatile long inventoryStoppedAtMs = 0;
@@ -353,6 +358,11 @@ public class ZebraGate
      */
     long readerSeenMs(TagData td, long nowMs)
     {
+        if (this.timeDiagLeft > 0)
+        {
+            this.timeDiagLeft--;
+            printMessage("Timestamp diagnostics: " + describeTimes(td, nowMs));
+        }
         try
         {
             SYSTEMTIME st = null;
@@ -370,13 +380,40 @@ public class ZebraGate
                 if (Math.abs(utc - nowMs) <= READER_TIME_MAX_SKEW_MS)
                 {
                     noteReaderTimeMode("reader timestamp (UTC)");
-                    return utc;
+                    return noteDelay(utc, nowMs);
                 }
                 long local = systemTimeToEpochMs(st, this.zone);
                 if (Math.abs(local - nowMs) <= READER_TIME_MAX_SKEW_MS)
                 {
                     noteReaderTimeMode("reader timestamp (local time)");
-                    return local;
+                    return noteDelay(local, nowMs);
+                }
+            }
+        }
+        catch (Throwable t)
+        {
+            // try the uptime timestamp
+        }
+
+        // Reader uptime timestamp: a counter since the reader started. Converted to the FX9600 clock
+        // with the smallest observed (processing time - uptime), i.e. the read that arrived fastest.
+        try
+        {
+            if (td.SeenTime != null && td.SeenTime.getUpTime() != null)
+            {
+                long up = td.SeenTime.getUpTime().getLastSeenTimeStamp();
+                if (up <= 0)
+                {
+                    up = td.SeenTime.getUpTime().getFirstSeenTimeStamp();
+                }
+                if (up > 0)
+                {
+                    Long ms = uptimeToEpochMs(up, nowMs);
+                    if (ms != null)
+                    {
+                        noteReaderTimeMode("reader uptime timestamp (" + (this.uptimeScale == 1000 ? "us" : "ms") + ")");
+                        return noteDelay(ms, nowMs);
+                    }
                 }
             }
         }
@@ -384,9 +421,97 @@ public class ZebraGate
         {
             // fall through to processing time
         }
+
         this.readerTimeFallbacks++;
         noteReaderTimeMode("processing time (no usable reader timestamp)");
         return nowMs;
+    }
+
+    // Uptime calibration. Main thread only.
+    private long uptimeFirst = -1;
+    private long uptimeFirstHostMs = 0;
+    private long uptimeScale = 0;          // 1000 = microseconds, 1 = milliseconds, 0 = not known yet
+    private long uptimeOffsetMs = Long.MAX_VALUE;
+
+    private Long uptimeToEpochMs(long up, long nowMs)
+    {
+        if (this.uptimeFirst < 0)
+        {
+            this.uptimeFirst = up;
+            this.uptimeFirstHostMs = nowMs;
+            return null;
+        }
+        if (this.uptimeScale == 0)
+        {
+            long hostElapsed = nowMs - this.uptimeFirstHostMs;
+            if (hostElapsed < 3000)
+            {
+                return null;
+            }
+            double ratio = (double) (up - this.uptimeFirst) / hostElapsed;
+            if (ratio > 500 && ratio < 2000)
+            {
+                this.uptimeScale = 1000;
+            }
+            else if (ratio > 0.5 && ratio < 2)
+            {
+                this.uptimeScale = 1;
+            }
+            else
+            {
+                printMessage("WARNING: reader uptime timestamp runs at an unknown rate (" + ratio + " per ms), not used");
+                this.uptimeFirst = up;
+                this.uptimeFirstHostMs = nowMs;
+                return null;
+            }
+            printMessage("Reader uptime timestamp unit: " + (this.uptimeScale == 1000 ? "microseconds" : "milliseconds"));
+        }
+        long upMs = up / this.uptimeScale;
+        this.uptimeOffsetMs = Math.min(this.uptimeOffsetMs, nowMs - upMs);
+        return upMs + this.uptimeOffsetMs;
+    }
+
+    /** Remembers the largest delay between the reader seeing a tag and ZebraGate processing it. */
+    private long noteDelay(long seenMs, long nowMs)
+    {
+        this.maxDelayMs = Math.max(this.maxDelayMs, nowMs - seenMs);
+        return seenMs;
+    }
+
+    private static String st(SYSTEMTIME t)
+    {
+        if (t == null)
+        {
+            return "null";
+        }
+        return String.format("%04d-%02d-%02d %02d:%02d:%02d.%03d", t.Year, t.Month, t.Day, t.Hour, t.Minute, t.Second, t.Milliseconds);
+    }
+
+    private String describeTimes(TagData td, long nowMs)
+    {
+        StringBuilder sb = new StringBuilder("tag=" + td.getTagID() + " host=" + nowMs + " (" + getTimeNowStr() + ")");
+        try
+        {
+            sb.append(" seenCount=").append(td.getTagSeenCount());
+            if (td.SeenTime == null)
+            {
+                sb.append(" SeenTime=null");
+            }
+            else
+            {
+                UTCTime u = td.SeenTime.getUTCTime();
+                sb.append(" utcFirst=").append(u == null ? "null" : st(u.getFirstSeenTimeStamp()));
+                sb.append(" utcLast=").append(u == null ? "null" : st(u.getLastSeenTimeStamp()));
+                UpTime up = td.SeenTime.getUpTime();
+                sb.append(" upFirst=").append(up == null ? "null" : String.valueOf(up.getFirstSeenTimeStamp()));
+                sb.append(" upLast=").append(up == null ? "null" : String.valueOf(up.getLastSeenTimeStamp()));
+            }
+        }
+        catch (Throwable t)
+        {
+            sb.append(" error=").append(t);
+        }
+        return sb.toString();
     }
 
     private void noteReaderTimeMode(String mode)
@@ -739,6 +864,7 @@ public class ZebraGate
                     break;
                 }
                 long hostMs = System.currentTimeMillis();
+                this.maxBatch = Math.max(this.maxBatch, newTags.length);
                 for (TagData td : newTags)
                 {
                     if (td == null)
@@ -1489,7 +1615,28 @@ public class ZebraGate
 
     private void startInventory(RFIDReader r) throws InvalidUsageException, OperationFailureException
     {
-        r.Actions.Inventory.perform();
+        // Report every tag read at once (tag report trigger 1), so that reads are not held in the
+        // reader's buffer. If the reader refuses, fall back to its default reporting.
+        boolean started = false;
+        try
+        {
+            TriggerInfo ti = new TriggerInfo();
+            ti.StartTrigger.setTriggerType(START_TRIGGER_TYPE.START_TRIGGER_TYPE_IMMEDIATE);
+            ti.StopTrigger.setTriggerType(STOP_TRIGGER_TYPE.STOP_TRIGGER_TYPE_IMMEDIATE);
+            ti.setTagReportTrigger(1);
+            r.Actions.Inventory.perform(null, ti, null);
+            started = true;
+            printMessage("Inventory started, every tag reported at once (tag report trigger 1)");
+        }
+        catch (Throwable t)
+        {
+            printMessage("WARNING: inventory with tag report trigger 1 failed (" + t + "), using the reader's default reporting");
+        }
+        if (!started)
+        {
+            r.Actions.Inventory.perform();
+        }
+        this.timeDiagLeft = 5;
         // Assume running; only an INVENTORY_STOP_EVENT turns this off.
         this.isInventoryRunning = true;
         this.inventoryStoppedAtMs = 0;
@@ -1643,6 +1790,8 @@ public class ZebraGate
             }
         }
 
+        long delay = this.maxDelayMs;
+        int batch = this.maxBatch;
         printMessage("STATUS reader=" + this.readerState
             + " inventory=" + (this.isInventoryRunning ? "running" : "stopped")
             + " eventClients=" + eventClients
@@ -1656,9 +1805,12 @@ public class ZebraGate
             + " dbTags=" + dbTags
             + " clockOffsetMs=" + this.clockOffsetMs
             + " timestamps='" + this.readerTimeMode + "' fallbacks=" + this.readerTimeFallbacks
+            + " maxDelayMs=" + delay + " maxBatch=" + batch
             + " pings=" + statPings.get()
             + " reconnects=" + statReconnects.get()
             + " memFreeKB=" + (Runtime.getRuntime().freeMemory() / 1024));
+        this.maxDelayMs = 0;
+        this.maxBatch = 0;
     }
 
     /** Main loop with the real reader. Never returns while running. */
