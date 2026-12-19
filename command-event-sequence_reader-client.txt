@@ -1,0 +1,24 @@
+Motorola Sirit / Zebra                              Sirit Client
+50008 event.connection id = 27\r\n\r\n                    
+                                                    50007 reader.register_event(27, ping)\r\n
+50007 ok\r\n\r\n                                          
+                                                    50007 reader.register_event(27, event.tag.arrive)\r\n
+50007 ok\r\n\r\n                                          
+                                                    50007 reader.register_event(27, event.tag.depart)\r\n
+50007 ok\r\n\r\n                                          
+                                                    50007 modem.diag.current_temperature\r\n
+50007 ok 27\r\n\r\n
+
+50008 event.tag.arrive tag_id=0x44CE00000000000000000901, first=2020-10-23T12:06:40.884, antenna=1
+50008 event.tag.arrive tag_id=0x44CE00000000000000000902, first=2020-10-23T12:06:41.044, antenna=1
+
+50008 event.tag.depart tag_id=0x44CE00000000000000000902, last=2020-10-23T12:06:43.928, antenna=1
+50008 event.tag.depart tag_id=0x44CE00000000000000000901, last=2020-10-23T12:06:44.025, antenna=1
+
+50008 event.tag.arrive tag_id=0x44CE00000000000000000901, first=2020-10-23T12:06:48.368, antenna=1
+50008 event.tag.arrive tag_id=0x44CE00000000000000000902, first=2020-10-23T12:06:48.442, antenna=1
+
+50008 event.tag.depart tag_id=0x44CE00000000000000000901, last=2020-10-23T12:06:48.449, antenna=1
+50008 event.tag.depart tag_id=0x44CE00000000000000000902, last=2020-10-23T12:06:51.113, antenna=1
+
+Depart messages can also replace antenna information with repeat=XX, which tells how many times tag was read between arrive and depart.

@@ -1,0 +1,6 @@
+*.class
+/ZebraGate.jar
+package_input_*/ZebraGate.jar
+*.log
+*.log.*
+*.lock

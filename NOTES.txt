@@ -1,0 +1,43 @@
+  NOTES:
+**********
+* Socket 50007 (command) must be opened before opening socket to 50008 (event). Otherwise communication party does not accept either connection.
+
+* TagData[] myTags = reader.Actions.getReadTags(n)
+    - myTags[i].getTagEventTimeStamp().ConvertTimetoString()
+        Getting TagEventTimeStamp works(?), but converting it does not. Not using the function or by hand. Either way something blocks and program hangs there.
+    - myTags[index].getTagSeenCount()
+        This seems to be always 1. Even when there are multiple reads of the same tag in buffer (myTags[]). (Control bit somewhere that must be set for this to work?)
+
+* Out going messages (event and command) must end to two windows style line endings (\r\n\r\n) for communication party to accept the message. But it will answer with only one line ending (\r\n).
+
+* "event.connection id = 19\r\n\r\n" must be sent first on event channel, after that the command channel will awake.
+
+* Reader MUST be connected before setting events or adding listeners. Otherwise you'll get null exception!
+
+* reader.Events.setTagReadEvent(true);
+    - Enables tag read notification. If this is set to false, no tag read notification will be sent.
+
+* reader.Events.setAttachTagDataWithReadEvent(false);
+    - When set to false, use GetReadTags(Ex) method to read the tags. Low tag rate could be read directly from the event variable (I think, maybe :)
+
+* See command-event-sequence_reader-client.txt for diagram of how messaging goes between this and the Sirit client.
+
+* In theory, tag can be read first from antenna A and last time from antenna B. In current implementation antenna information is not updated and therefore depart message can be from different antenna reading than arrive message, but message says they are both from the same antenna (arrive reading).
+
+* Get MAC address in FX9600 using command 'cat /sys/class/net/eth0/address' in shell (ssh).
+* License validity check uses uppercase MAC hexes!
+* If license check fails, 4 lines of scrambled info is printed. They contain information to check what went wrong.
+
+* time.info = [datetime] message is silently ignored. I don't know what to do with the info. Should the reader's date and time be changed?
+
+* Currently it's unknown how to get current temperature from the device. There is a method for it in documentation in internet, but it does not exist in the api library.
+
+* Tag ID and antenna information are only ones needed for Visy's gate application. Not sure if antenna information is actually used for anything.
+
+* Visy gate registers only tag arrive and ping events.
+
+* Raw tag from reader is 26 characters long and starts with '0x' (is hexadecimal). Reader api drops '0x' from the start and provides the rest to the application.
+    Therefore arriving tag is 24 characters long and does not contain '0x' prefix.
+
+NOTE (3.0.0): the notes above are from the 2.x gate version. For the results service version see
+CLAUDE.md. The FX9500 capture analysis (2026-12-19) is at https://claude.ai/artifact/2AEpmf6W4W9FweWCcVDUpE

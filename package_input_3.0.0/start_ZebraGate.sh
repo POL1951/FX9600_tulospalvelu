@@ -1,0 +1,45 @@
+#!/bin/sh
+# Start script for ZebraGate.
+#
+# Starts a supervisor loop in the background. The supervisor restarts the Java
+# application whenever it exits: after a crash, after the application's own
+# watchdog halts it, or if it gives up. Without this nothing would restart it.
+#
+# NOTE: this file must have Unix (LF) line endings.
+
+APP_DIR=/apps
+JAR="$APP_DIR/ZebraGate.jar"
+SUP_PID_FILE="$APP_DIR/ZebraGate_supervisor.pid"
+SUP_LOG="$APP_DIR/ZebraGate_supervisor.log"
+OUT_LOG="$APP_DIR/ZebraGate.out"
+
+echo "Starting application"
+
+# Make sure no old copy is running. An old copy would keep ports 50007/50008
+# and fight with the new one over the single LLRP connection to the reader.
+sh "$APP_DIR/stop_ZebraGate.sh"
+
+(
+    trap '' HUP
+    cd "$APP_DIR" || exit 1
+    while true
+    do
+        # Keep the supervisor log small.
+        if [ -f "$SUP_LOG" ] && [ "$(wc -c < "$SUP_LOG")" -gt 200000 ]; then
+            mv -f "$SUP_LOG" "$SUP_LOG.1"
+        fi
+
+        # Keep the console output of the previous run (JVM crash messages end up here).
+        if [ -f "$OUT_LOG" ]; then
+            mv -f "$OUT_LOG" "$OUT_LOG.prev"
+        fi
+
+        echo "$(date '+%Y-%m-%dT%H:%M:%S') starting ZebraGate" >> "$SUP_LOG"
+        java -jar "$JAR" > "$OUT_LOG" 2>&1
+        echo "$(date '+%Y-%m-%dT%H:%M:%S') ZebraGate exited with code $?, restarting in 5 s" >> "$SUP_LOG"
+        sleep 5
+    done
+) < /dev/null > /dev/null 2>&1 &
+
+echo $! > "$SUP_PID_FILE"
+echo "Started application in background (supervisor pid $!)"
