@@ -39,6 +39,11 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   stuck at 100 per batch, ~10000 reads per 85 s, delays up to 10 s. 3.0.4 adds msGetReadTags/msTimestamps/
   msHandle and heap figures to STATUS, `reader.batch` (default 500), `time.source=auto|host`, and gives up
   parsing reader timestamps after 500 failures in a row.
+- 3.0.4 on the test reader: reader UTC timestamps ARE correct (SeenTime UTC), but processing lagged 14 s
+  (all very slow: ~110 ms per read, heap 6 MB of 95 MB), so the old 10 s skew limit rejected them. 3.0.5:
+  skew limit 120 s, PEAK_RSSI no longer requested, `reader.session=0..3` (Gen2 session S1/S2 cuts reads).
+  getAntennaRfConfig throws NoSuchFieldError extendedOnTimeMicroseconds: the bundled 2020 SDK jar is older
+  than the reader's native library.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -55,7 +60,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.4.txt` (folder `package_input_3.0.4`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.5.txt` (folder `package_input_3.0.5`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

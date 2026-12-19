@@ -36,6 +36,10 @@ final class Config
     // (no TagStorageSettings change, no timestamp parsing: the 2.x way).
     public String timeSource = "auto";
 
+    // Gen2 session 0-3 for every antenna, -1 = reader's own. S1/S2 make a tag that has been read stay
+    // quiet for a while, which cuts the read rate a lot when many tags are in the field.
+    public int session = -1;
+
     // Tags asked from the SDK per getReadTags call.
     public int readBatch = 500;
 
@@ -102,6 +106,7 @@ final class Config
         this.reportEveryTag = Boolean.parseBoolean(str(p, "inventory.reportEveryTag", "false"));
         this.timeSource = str(p, "time.source", "auto").toLowerCase(Locale.ROOT);
         this.readBatch = Math.max(10, integer(p, "reader.batch", this.readBatch));
+        this.session = integer(p, "reader.session", -1);
         String pw = str(p, "antenna.power.dbm", "");
         if (!pw.isEmpty())
         {
@@ -152,9 +157,10 @@ public class ZebraGate
     private static final long LOOP_INTERVAL_MS = 100;
 
     // A reader timestamp further than this from the FX9600's own clock is not trusted.
-    private static final long READER_TIME_MAX_SKEW_MS = 10000;
+    // Processing can lag far behind with hundreds of tags (14 s seen on the test reader), so this is wide.
+    private static final long READER_TIME_MAX_SKEW_MS = 120000;
 
-    static final String VERSION = "3.0.4";
+    static final String VERSION = "3.0.5";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -1576,7 +1582,7 @@ public class ZebraGate
         {
             TagStorageSettings tss = r.Config.getTagStorageSettings();
             tss.setTagFields(new TAG_FIELD[] { TAG_FIELD.ANTENNA_ID, TAG_FIELD.FIRST_SEEN_TIME_STAMP,
-                TAG_FIELD.LAST_SEEN_TIME_STAMP, TAG_FIELD.TAG_SEEN_COUNT, TAG_FIELD.PEAK_RSSI });
+                TAG_FIELD.LAST_SEEN_TIME_STAMP, TAG_FIELD.TAG_SEEN_COUNT });
             r.Config.setTagStorageSettings(tss);
         }
         catch (Throwable t)
@@ -1585,6 +1591,7 @@ public class ZebraGate
         }
 
         applyAntennaPower(r);
+        applySession(r);
 
         // Add listener that only wakes up the main thread
         r.Events.addEventsListener(this.eventsHandler);
@@ -1646,6 +1653,29 @@ public class ZebraGate
         catch (Throwable t)
         {
             printMessage("WARNING: could not set antenna power to " + (table[best] / scale) + " dBm: " + t);
+        }
+    }
+
+    private void applySession(RFIDReader r)
+    {
+        if (config.session < 0 || config.session > 3)
+        {
+            return;
+        }
+        try
+        {
+            SESSION sess = SESSION.GetSession(config.session);
+            for (short id : r.Config.Antennas.getAvailableAntennas())
+            {
+                Antennas.SingulationControl sc = r.Config.Antennas.getSingulationControl(id);
+                sc.setSession(sess);
+                r.Config.Antennas.setSingulationControl(id, sc);
+            }
+            printMessage("Gen2 session set to S" + config.session + " on every antenna");
+        }
+        catch (Throwable t)
+        {
+            printMessage("WARNING: could not set Gen2 session S" + config.session + ": " + t);
         }
     }
 
