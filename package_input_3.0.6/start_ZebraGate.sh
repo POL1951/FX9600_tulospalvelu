@@ -9,6 +9,7 @@
 
 APP_DIR=/apps
 JAR="$APP_DIR/ZebraGate.jar"
+PLATFORM_JAR=/mnt/platform/lib/Symbol.RFID.API3.jar
 SUP_PID_FILE="$APP_DIR/ZebraGate_supervisor.pid"
 SUP_LOG="$APP_DIR/ZebraGate_supervisor.log"
 OUT_LOG="$APP_DIR/ZebraGate.out"
@@ -35,7 +36,9 @@ sh "$APP_DIR/stop_ZebraGate.sh"
         fi
 
         echo "$(date '+%Y-%m-%dT%H:%M:%S') starting ZebraGate" >> "$SUP_LOG"
-        java -jar "$JAR" > "$OUT_LOG" 2>&1
+        # The reader's own RFID API jar first: it matches the reader's native library. The copy
+        # inside ZebraGate.jar (SDK 2020) is used only if the reader has none.
+        java -cp "$PLATFORM_JAR:$JAR" ZebraGate > "$OUT_LOG" 2>&1
         echo "$(date '+%Y-%m-%dT%H:%M:%S') ZebraGate exited with code $?, restarting in 5 s" >> "$SUP_LOG"
         sleep 5
     done

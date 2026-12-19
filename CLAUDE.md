@@ -44,6 +44,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   skew limit 120 s, PEAK_RSSI no longer requested, `reader.session=0..3` (Gen2 session S1/S2 cuts reads).
   getAntennaRfConfig throws NoSuchFieldError extendedOnTimeMicroseconds: the bundled 2020 SDK jar is older
   than the reader's native library.
+- 3.0.6: start_ZebraGate.sh runs `java -cp /mnt/platform/lib/Symbol.RFID.API3.jar:/apps/ZebraGate.jar ZebraGate`
+  so the reader's own API jar (matching its native lib) wins over the bundled one. Test reader: 246 MB RAM,
+  ~3.5 MB free, no swap; the web UI (httpd) used 35 % CPU while open.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -60,7 +63,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.5.txt` (folder `package_input_3.0.5`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.6.txt` (folder `package_input_3.0.6`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

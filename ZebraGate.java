@@ -160,7 +160,7 @@ public class ZebraGate
     // Processing can lag far behind with hundreds of tags (14 s seen on the test reader), so this is wide.
     private static final long READER_TIME_MAX_SKEW_MS = 120000;
 
-    static final String VERSION = "3.0.5";
+    static final String VERSION = "3.0.6";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
