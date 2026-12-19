@@ -35,6 +35,10 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   3.0.3 read nothing on the FX9600 - do not make it the default. Timestamp order: SeenTime UTC
   (as UTC or local), then SeenTime uptime (unit and offset calibrated), then processing time. The first 5
   reads after connect are dumped to the log ("Timestamp diagnostics"); STATUS shows maxDelayMs and maxBatch.
+- 3.0.3 on the test reader (hundreds of tags): reader gave no usable timestamps (processing time), reads
+  stuck at 100 per batch, ~10000 reads per 85 s, delays up to 10 s. 3.0.4 adds msGetReadTags/msTimestamps/
+  msHandle and heap figures to STATUS, `reader.batch` (default 500), `time.source=auto|host`, and gives up
+  parsing reader timestamps after 500 failures in a row.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -51,7 +55,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.3.txt` (folder `package_input_3.0.3`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.4.txt` (folder `package_input_3.0.4`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

@@ -32,6 +32,13 @@ final class Config
     // Start inventory with tag report trigger 1 (experimental: 3.0.2 read nothing with it on the FX9600).
     public boolean reportEveryTag = false;
 
+    // auto = use the reader's own timestamps if it gives them; host = always the processing time
+    // (no TagStorageSettings change, no timestamp parsing: the 2.x way).
+    public String timeSource = "auto";
+
+    // Tags asked from the SDK per getReadTags call.
+    public int readBatch = 500;
+
     // Transmit power of every antenna in dBm. NaN = leave the reader's own setting.
     public double antennaPowerDbm = Double.NaN;
 
@@ -93,6 +100,8 @@ final class Config
         this.tagDbMaxTags = Math.max(100, integer(p, "tag.db.maxTags", this.tagDbMaxTags));
         this.timeZone = str(p, "time.zone", "");
         this.reportEveryTag = Boolean.parseBoolean(str(p, "inventory.reportEveryTag", "false"));
+        this.timeSource = str(p, "time.source", "auto").toLowerCase(Locale.ROOT);
+        this.readBatch = Math.max(10, integer(p, "reader.batch", this.readBatch));
         String pw = str(p, "antenna.power.dbm", "");
         if (!pw.isEmpty())
         {
@@ -145,7 +154,7 @@ public class ZebraGate
     // A reader timestamp further than this from the FX9600's own clock is not trusted.
     private static final long READER_TIME_MAX_SKEW_MS = 10000;
 
-    static final String VERSION = "3.0.3";
+    static final String VERSION = "3.0.4";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -261,6 +270,10 @@ public class ZebraGate
     private int timeDiagLeft = 0;
     // Largest delay from reader timestamp to processing, and largest getReadTags batch, since the last STATUS.
     private long maxDelayMs = 0;
+    // Time spent since the last STATUS (main thread only).
+    private long nsGetReadTags = 0;
+    private long nsTimestamps = 0;
+    private long nsHandle = 0;
     private int maxBatch = 0;
 
     private volatile boolean isInventoryRunning = false;
@@ -361,6 +374,32 @@ public class ZebraGate
      * field: ConvertTimetoString() has been seen to hang.
      */
     long readerSeenMs(TagData td, long nowMs)
+    {
+        if (this.readerTimeDisabled)
+        {
+            return nowMs;
+        }
+        long ms = readerSeenMsTry(td, nowMs);
+        if (ms == nowMs && this.readerTimeMode.startsWith("processing"))
+        {
+            // Give up after many reads in a row without a usable reader timestamp: trying costs time.
+            if (++this.consecutiveFallbacks >= 500)
+            {
+                this.readerTimeDisabled = true;
+                printMessage("Reader gives no usable timestamps (500 reads in a row), using processing time from now on");
+            }
+        }
+        else
+        {
+            this.consecutiveFallbacks = 0;
+        }
+        return ms;
+    }
+
+    private boolean readerTimeDisabled = false;
+    private int consecutiveFallbacks = 0;
+
+    long readerSeenMsTry(TagData td, long nowMs)
     {
         if (this.timeDiagLeft > 0)
         {
@@ -862,7 +901,9 @@ public class ZebraGate
         {
             for (int batch = 0; batch < MAX_READ_BATCHES; batch++)
             {
-                TagData[] newTags = r.Actions.getReadTags(100);
+                long t0 = System.nanoTime();
+                TagData[] newTags = r.Actions.getReadTags(config.readBatch);
+                this.nsGetReadTags += System.nanoTime() - t0;
                 if (newTags == null || newTags.length == 0)
                 {
                     break;
@@ -884,10 +925,15 @@ public class ZebraGate
                     {
                         count = 1;
                     }
-                    handleRead(td.getTagID(), td.getAntennaID(), readerSeenMs(td, hostMs), hostMs, count);
+                    long t1 = System.nanoTime();
+                    long seen = readerSeenMs(td, hostMs);
+                    long t2 = System.nanoTime();
+                    handleRead(td.getTagID(), td.getAntennaID(), seen, hostMs, count);
+                    this.nsTimestamps += t2 - t1;
+                    this.nsHandle += System.nanoTime() - t2;
                 }
                 heartbeat("processTags");
-                if (newTags.length < 100)
+                if (newTags.length < config.readBatch)
                 {
                     break;
                 }
@@ -1521,7 +1567,12 @@ public class ZebraGate
 
         // Ask the reader for its own first/last seen timestamps, antenna and seen count. Used for the
         // timestamps sent to the client. Failure is not fatal: processing time is used instead.
-        try
+        if ("host".equals(config.timeSource))
+        {
+            this.readerTimeDisabled = true;
+            printMessage("time.source=host: timestamps are the processing time, reader timestamps not requested");
+        }
+        else try
         {
             TagStorageSettings tss = r.Config.getTagStorageSettings();
             tss.setTagFields(new TAG_FIELD[] { TAG_FIELD.ANTENNA_ID, TAG_FIELD.FIRST_SEEN_TIME_STAMP,
@@ -1641,7 +1692,7 @@ public class ZebraGate
             r.Actions.Inventory.perform();
             printMessage("Inventory started with the reader's default reporting");
         }
-        this.timeDiagLeft = 5;
+        this.timeDiagLeft = this.readerTimeDisabled ? 0 : 5;
         // Assume running; only an INVENTORY_STOP_EVENT turns this off.
         this.isInventoryRunning = true;
         this.inventoryStoppedAtMs = 0;
@@ -1813,7 +1864,15 @@ public class ZebraGate
             + " maxDelayMs=" + delay + " maxBatch=" + batch
             + " pings=" + statPings.get()
             + " reconnects=" + statReconnects.get()
-            + " memFreeKB=" + (Runtime.getRuntime().freeMemory() / 1024));
+            + " msGetReadTags=" + (this.nsGetReadTags / 1000000)
+            + " msTimestamps=" + (this.nsTimestamps / 1000000)
+            + " msHandle=" + (this.nsHandle / 1000000)
+            + " memFreeKB=" + (Runtime.getRuntime().freeMemory() / 1024)
+            + " memTotalKB=" + (Runtime.getRuntime().totalMemory() / 1024)
+            + " memMaxKB=" + (Runtime.getRuntime().maxMemory() / 1024));
+        this.nsGetReadTags = 0;
+        this.nsTimestamps = 0;
+        this.nsHandle = 0;
         this.maxDelayMs = 0;
         this.maxBatch = 0;
     }
