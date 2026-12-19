@@ -7,7 +7,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ZebraGate 3.x is the **results service (tulospalvelu) version** of ZebraGate. It runs on a Zebra FX9600
 RFID reader, reads tags over LLRP with Zebra's RFID API3 SDK, and emulates an FX9500 / Sirit INfinity 610
 towards a timing / results system. The Outokumpu Tornio gate version (2.x) lives in C:\FX9600_codex and on
-GitHub branch `main`; do not touch those. This folder (C:\FX9600_result, branch `tulospalvelu`) is free to change.
+GitHub POL1951/ZebraGate (branch `main`); do not touch those. This version lives in C:\FX9600_result and in
+GitHub POL1951/FX9600_tulospalvelu, and is free to change.
 
 Protocol (from a Wireshark capture of the results software against a real FX9500, 2026-12-19):
 
