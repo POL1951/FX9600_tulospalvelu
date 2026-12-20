@@ -67,6 +67,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   expiring (many "socket write failed"). 3.0.9: `reader.noReadReconnectSec` (default 60) reconnects; events and
   poll commands are no longer logged (`log.events`, `log.commands`); reader timestamps accepted up to 10 s
   ahead / 10 min behind.
+- 3.0.10: antenna power below the reader's minimum refused; `led.onRead=true` lights the application LED
+  green while reads come in (ReaderManagement.setUserLED, login with `reader.admin.user/password` from the
+  local config only, own thread, at most one call a second).
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -83,7 +86,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.9.txt` (folder `package_input_3.0.9`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.10.txt` (folder `package_input_3.0.10`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

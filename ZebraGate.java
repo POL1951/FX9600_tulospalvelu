@@ -49,6 +49,12 @@ final class Config
     // With no tags in the field this only reconnects now and then. 0 = off.
     public int noReadReconnectSec = 60;
 
+    // Light the reader's application (user) LED green while tags are being read. Needs the reader's
+    // admin login (reader management); the password is kept only in the config file on the reader.
+    public boolean ledOnRead = false;
+    public String rmUser = "admin";
+    public String rmPassword = "";
+
     // Tags asked from the SDK per getReadTags call.
     public int readBatch = 500;
 
@@ -133,6 +139,9 @@ final class Config
         this.readBatch = Math.max(10, integer(p, "reader.batch", this.readBatch));
         this.session = integer(p, "reader.session", -1);
         this.noReadReconnectSec = Math.max(0, integer(p, "reader.noReadReconnectSec", this.noReadReconnectSec));
+        this.ledOnRead = Boolean.parseBoolean(str(p, "led.onRead", "false"));
+        this.rmUser = str(p, "reader.admin.user", this.rmUser);
+        this.rmPassword = str(p, "reader.admin.password", "");
         String pw = str(p, "antenna.power.dbm", "");
         if (!pw.isEmpty())
         {
@@ -210,7 +219,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.9";
+    static final String VERSION = "3.0.10";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -838,6 +847,7 @@ public class ZebraGate
             return;
         }
         statReads.incrementAndGet();
+        this.lastTagReadMs = hostMs;
 
         // Tag database: everything since the last purge.
         TagState db = this.tagDb.get(tagId);
@@ -1426,6 +1436,92 @@ public class ZebraGate
     private volatile boolean readerSettingsChanged = false;
     // FX9600 clock of the latest batch of reads (main thread); reset at every connect.
     private long lastReaderReadMs = System.currentTimeMillis();
+    // FX9600 clock of the latest accepted read, for the LED thread.
+    private volatile long lastTagReadMs = 0;
+
+    /**
+     * led.onRead: keeps the application LED green while reads come in (one reader management call
+     * a second at most, lit for 1 s each time), so it goes dark about a second after the last read.
+     * Runs in its own thread: reader management calls go to rmserver and must never hold up reading.
+     */
+    void startLedThread()
+    {
+        if (!config.ledOnRead || !config.simTags.isEmpty())
+        {
+            return;
+        }
+        if (config.rmPassword.isEmpty())
+        {
+            printMessage("WARNING: led.onRead=true but reader.admin.password is not set, LED not used");
+            return;
+        }
+        Thread t = new Thread("ReadLed")
+        {
+            @Override
+            public void run()
+            {
+                ReaderManagement rm = null;
+                long nextLoginMs = 0;
+                boolean lit = false;
+                while (running)
+                {
+                    try
+                    {
+                        Thread.sleep(lit ? 900 : 200);
+                        long now = System.currentTimeMillis();
+                        boolean reading = now - lastTagReadMs < 1000;
+                        if (!reading)
+                        {
+                            lit = false;   // the LED goes off by itself when its 1 s runs out
+                            continue;
+                        }
+                        if (rm == null)
+                        {
+                            if (now < nextLoginMs)
+                            {
+                                continue;
+                            }
+                            nextLoginMs = now + 60000;
+                            ReaderManagement m = new ReaderManagement();
+                            try
+                            {
+                                m.login(new LoginInfo("127.0.0.1", config.rmUser, config.rmPassword, SECURE_MODE.HTTP, false),
+                                    READER_TYPE.FX);
+                            }
+                            catch (OperationFailureException e)
+                            {
+                                // Readers with the web server on HTTPS only.
+                                m.login(new LoginInfo("127.0.0.1", config.rmUser, config.rmPassword, SECURE_MODE.HTTPS, false),
+                                    READER_TYPE.FX);
+                            }
+                            rm = m;
+                            printMessage("Read LED: reader management login ok");
+                        }
+                        rm.setUserLED(new LedInfo(LED_COLOR.LED_GREEN, 1, false));
+                        lit = true;
+                    }
+                    catch (InterruptedException e)
+                    {
+                        return;
+                    }
+                    catch (OperationFailureException e)
+                    {
+                        printMessage("WARNING: read LED failed (retry in 60 s): " + e.getStatusDescription() + " " + e.getVendorMessage());
+                        rm = null;
+                        lit = false;
+                    }
+                    catch (Throwable e)
+                    {
+                        printMessage("WARNING: read LED failed (retry in 60 s): " + e);
+                        rm = null;
+                        lit = false;
+                    }
+                }
+            }
+        };
+        t.setDaemon(true);
+        t.start();
+    }
     private final Object configFileLock = new Object();
 
     int portCount()
@@ -2802,6 +2898,8 @@ public class ZebraGate
 
         app.new SiritServerThread(COMMAND_PORT).start();
         app.new SiritServerThread(EVENT_PORT).start();
+
+        app.startLedThread();
 
         if (config.simTags.isEmpty())
         {
