@@ -27,7 +27,11 @@ final class Config
     public int rawLengthMax = 0;
 
     // A tag departs when it has not been read for this long (FX9500: about 2 s).
-    public long departTimeoutMs = 2000;
+    public volatile long departTimeoutMs = 2000;
+
+    // The same tag is reported again (event.tag.depart / arrive, tag.db line) only after this many
+    // seconds have passed since it was last reported. 0 = off: every pass is reported (FX9500 way).
+    public volatile int resendMinSec = 0;
 
     // Start inventory with tag report trigger 1 (experimental: 3.0.2 read nothing with it on the FX9600).
     public boolean reportEveryTag = false;
@@ -101,6 +105,7 @@ final class Config
         this.rawLengthMin = integer(p, "tag.raw.length.min", 0);
         this.rawLengthMax = integer(p, "tag.raw.length.max", 0);
         this.departTimeoutMs = Math.max(100, integer(p, "tag.depart.timeoutMs", (int) this.departTimeoutMs));
+        this.resendMinSec = Math.max(0, integer(p, "tag.resend.minSec", 0));
         this.tagDbMaxTags = Math.max(100, integer(p, "tag.db.maxTags", this.tagDbMaxTags));
         this.timeZone = str(p, "time.zone", "");
         this.reportEveryTag = Boolean.parseBoolean(str(p, "inventory.reportEveryTag", "false"));
@@ -160,7 +165,7 @@ public class ZebraGate
     // Processing can lag far behind with hundreds of tags (14 s seen on the test reader), so this is wide.
     private static final long READER_TIME_MAX_SKEW_MS = 120000;
 
-    static final String VERSION = "3.0.6";
+    static final String VERSION = "3.0.7";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -262,6 +267,10 @@ public class ZebraGate
     private final HashMap<String, TagState> presentTags = new HashMap<>();
     // Tag database for tag.db.get_and_purge(), in first-seen order. Guarded by tagLock.
     private LinkedHashMap<String, TagState> tagDb = new LinkedHashMap<>();
+    // tag.resend.minSec: when each tag was last reported (FX9600 clock), per channel. Guarded by tagLock.
+    private final HashMap<String, Long> lastEventMs = new HashMap<>();
+    private final HashMap<String, Long> lastDbMs = new HashMap<>();
+    private long lastResendPruneMs = 0;
     private boolean tagDbFullLogged = false;
     private final HashMap<String, Long> invalidTagLogged = new HashMap<>();
     private final Object tagLock = new Object();
@@ -295,6 +304,7 @@ public class ZebraGate
     private final AtomicLong statReads = new AtomicLong();
     private final AtomicLong statArrives = new AtomicLong();
     private final AtomicLong statDeparts = new AtomicLong();
+    private final AtomicLong statSuppressed = new AtomicLong();
     private final AtomicLong statInvalid = new AtomicLong();
     private final AtomicLong statPings = new AtomicLong();
     private final AtomicLong statReconnects = new AtomicLong();
@@ -698,6 +708,7 @@ public class ZebraGate
         long lastHostMs;         // FX9600 clock when the latest read was processed (for depart timing)
         int antenna;
         long repeat;
+        boolean reported;        // arrive of this pass was sent (tag.resend.minSec)
 
         TagState(String tagId, long seenMs, long hostMs, int antenna, int count)
         {
@@ -810,10 +821,15 @@ public class ZebraGate
         present = new TagState(tagId, seenMs, hostMs, antenna, count);
         this.presentTags.put(tagId, present);
         statArrives.incrementAndGet();
-        String msg = tagMessage("event.tag.arrive", present, true);
         if (rfidConfig.sendArrive)
         {
-            EventsPrint(msg);
+            // Arrive and depart of one pass share the resend window: the depart of a reported arrive is
+            // still sent.
+            if (resendAllowed(this.lastEventMs, tagId, hostMs))
+            {
+                present.reported = true;
+                EventsPrint(tagMessage("event.tag.arrive", present, true));
+            }
         }
     }
 
@@ -828,11 +844,48 @@ public class ZebraGate
             {
                 it.remove();
                 statDeparts.incrementAndGet();
-                if (rfidConfig.sendDepart)
+                if (rfidConfig.sendDepart && (t.reported || resendAllowed(this.lastEventMs, t.tagId, hostNowMs)))
                 {
                     EventsPrint(tagMessage("event.tag.depart", t, false));
                 }
             }
+        }
+        pruneResend(hostNowMs);
+    }
+
+    /**
+     * tag.resend.minSec: true if the tag may be reported now, and then remembers the time.
+     * Caller holds tagLock.
+     */
+    boolean resendAllowed(Map<String, Long> last, String tagId, long nowMs)
+    {
+        long minMs = config.resendMinSec * 1000L;
+        if (minMs <= 0)
+        {
+            return true;
+        }
+        Long prev = last.get(tagId);
+        if (prev != null && nowMs - prev < minMs)
+        {
+            statSuppressed.incrementAndGet();
+            return false;
+        }
+        last.put(tagId, nowMs);
+        return true;
+    }
+
+    /** Forgets report times older than the resend window. Caller holds tagLock. */
+    private void pruneResend(long nowMs)
+    {
+        if (nowMs - this.lastResendPruneMs < 10000)
+        {
+            return;
+        }
+        this.lastResendPruneMs = nowMs;
+        long minMs = config.resendMinSec * 1000L;
+        for (Map<String, Long> m : Arrays.asList(this.lastEventMs, this.lastDbMs))
+        {
+            m.values().removeIf(v -> nowMs - v >= minMs);
         }
     }
 
@@ -885,7 +938,16 @@ public class ZebraGate
         List<TagState> entries;
         synchronized (this.tagLock)
         {
-            entries = new ArrayList<>(this.tagDb.values());
+            entries = new ArrayList<>();
+            long now = System.currentTimeMillis();
+            for (TagState t : this.tagDb.values())
+            {
+                // tag.db.get() only looks, so it does not use up the resend window.
+                if (!purge || resendAllowed(this.lastDbMs, t.tagId, now))
+                {
+                    entries.add(t);
+                }
+            }
             if (purge)
             {
                 this.tagDb = new LinkedHashMap<>();
@@ -1060,6 +1122,18 @@ public class ZebraGate
         return null;
     }
 
+    static Long parseLongOrNull(String s)
+    {
+        try
+        {
+            return Long.parseLong(s.trim());
+        }
+        catch (NumberFormatException e)
+        {
+            return null;
+        }
+    }
+
     /**
      * Handles one command line from port 50007 and returns the reply without the final \r\n\r\n.
      * Public for the off-line tests.
@@ -1149,6 +1223,42 @@ public class ZebraGate
                 rfidConfig.departFields = fields;
             }
             printMessage((arrive ? "arrive" : "depart") + " fields: " + fieldsText(fields));
+            return "ok";
+        }
+
+        if (lower.startsWith("tag.reporting.depart_time"))
+        {
+            // FX9500: milliseconds without a read before the tag departs. Not saved to the config file.
+            int eq = cmd.indexOf('=');
+            if (eq < 0)
+            {
+                return "ok " + config.departTimeoutMs;
+            }
+            Long v = parseLongOrNull(cmd.substring(eq + 1));
+            if (v == null || v < 100)
+            {
+                return "error.parser.invalid_value";
+            }
+            config.departTimeoutMs = v;
+            printMessage("depart time set to " + v + " ms by client (until restart)");
+            return "ok";
+        }
+
+        if (lower.startsWith("tag.reporting.resend_time"))
+        {
+            // ZebraGate's own: seconds before the same tag is reported again (tag.resend.minSec).
+            int eq = cmd.indexOf('=');
+            if (eq < 0)
+            {
+                return "ok " + config.resendMinSec;
+            }
+            Long v = parseLongOrNull(cmd.substring(eq + 1));
+            if (v == null || v < 0 || v > 86400)
+            {
+                return "error.parser.invalid_value";
+            }
+            config.resendMinSec = v.intValue();
+            printMessage("resend time set to " + v + " s by client (until restart)");
             return "ok";
         }
 
@@ -1885,6 +1995,7 @@ public class ZebraGate
             + " reads=" + statReads.get()
             + " arrives=" + statArrives.get()
             + " departs=" + statDeparts.get()
+            + " resendMinSec=" + config.resendMinSec + " suppressed=" + statSuppressed.get()
             + " ignored=" + statInvalid.get()
             + " dbPolls=" + statDbPolls.get()
             + " presentTags=" + present
@@ -2171,6 +2282,7 @@ public class ZebraGate
         app.printMessage("ZebraGate " + VERSION + " (results service / FX9500 emulation) starting. Config: " + configFile
             + ", reader: " + config.hostIp + ":" + config.hostPort
             + ", depart timeout " + config.departTimeoutMs + " ms"
+            + ", resend after " + config.resendMinSec + " s"
             + ", time zone " + app.zone
             + ", antenna power " + (Double.isNaN(config.antennaPowerDbm) ? "reader's own" : config.antennaPowerDbm + " dBm")
             + ", filter: " + (config.rawPrefix.isEmpty() && config.rawLengthMin == 0 && config.rawLengthMax == 0
