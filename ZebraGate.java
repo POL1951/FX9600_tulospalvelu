@@ -1427,6 +1427,16 @@ public class ZebraGate
 
     // ---------------------------------------------------------------- FX9500 reader settings
 
+    /** /apps/ZebraGate.config -> /apps/ZebraGate.settings */
+    static File settingsFile(String configFile)
+    {
+        File c = new File(configFile);
+        String name = c.getName();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        return new File(c.getAbsoluteFile().getParentFile(), base + ".settings");
+    }
+
     // Filled from the reader at connect (main thread), read by the command threads.
     private volatile int readerPortCount = 0;          // 0 = not known yet
     private volatile int readerMaxPowerTenths = 0;     // 0 = not known yet
@@ -1727,10 +1737,13 @@ public class ZebraGate
 
         synchronized (this.configFileLock)
         {
-            File file = new File(config.configFile);
+            File file = settingsFile(config.configFile);
             try
             {
-                byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+                byte[] bytes = file.isFile() ? java.nio.file.Files.readAllBytes(file.toPath())
+                    : ("# ZebraGate settings saved with reader.profile.save (Lukijan asetukset page).\n"
+                        + "# They override ZebraGate.config and survive installing a new package. Delete this file to\n"
+                        + "# go back to ZebraGate.config.\n").getBytes("ISO-8859-1");
                 String text = new String(bytes, "ISO-8859-1");
                 String nl = text.contains("\r\n") ? "\r\n" : "\n";
                 List<String> lines = new ArrayList<>(Arrays.asList(text.split("\r?\n", -1)));
@@ -2846,6 +2859,22 @@ public class ZebraGate
             System.out.println("FATAL: Could not read configuration file. " + configFile);
             System.exit(1);
         }
+        // Settings saved with reader.profile.save live in their own file, which a package install does not
+        // overwrite (the .deb brings a fresh ZebraGate.config). They override the config file.
+        File settings = settingsFile(configFile);
+        boolean haveSettings = false;
+        if (settings.isFile())
+        {
+            try (FileInputStream fis = new FileInputStream(settings))
+            {
+                prop.load(fis);
+                haveSettings = true;
+            }
+            catch (IOException ex)
+            {
+                System.out.println("WARNING: could not read " + settings + ": " + ex);
+            }
+        }
         config.load(prop);
 
         try
@@ -2864,6 +2893,7 @@ public class ZebraGate
 
         app.printMessage("==================================================");
         app.printMessage("ZebraGate " + VERSION + " (results service / FX9500 emulation) starting. Config: " + configFile
+            + (haveSettings ? " + " + settings : "")
             + ", reader: " + config.hostIp + ":" + config.hostPort
             + ", depart timeout " + config.departTimeoutMs + " ms"
             + ", resend after " + config.resendMinSec + " s"

@@ -69,7 +69,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   ahead / 10 min behind.
 - 3.0.10: antenna power below the reader's minimum refused; `led.onRead=true` lights the application LED
   green while reads come in (ReaderManagement.setUserLED, login with `reader.admin.user/password` from the
-  local config only, own thread, at most one call a second).
+  local config only, own thread, at most one call a second). reader.profile.save now writes
+  `ZebraGate.settings` next to the config (loaded after it, overrides it), because installing a .deb replaces
+  /apps/ZebraGate.config.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
