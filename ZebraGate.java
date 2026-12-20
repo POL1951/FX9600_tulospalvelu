@@ -44,6 +44,11 @@ final class Config
     // quiet for a while, which cuts the read rate a lot when many tags are in the field.
     public int session = -1;
 
+    // Reconnect if the reader has given no reads for this many seconds although inventory is running
+    // (seen on the FX9600 2026-12-20: reads stopped for good, connection and inventory looked fine).
+    // With no tags in the field this only reconnects now and then. 0 = off.
+    public int noReadReconnectSec = 60;
+
     // Tags asked from the SDK per getReadTags call.
     public int readBatch = 500;
 
@@ -80,6 +85,9 @@ final class Config
     public String logDir = "/apps";
     public int logMaxBytes = 1000000;
     public int logFiles = 5;
+    // Log every event sent (one line per tag arrive/depart) / every command, also polls.
+    public boolean logEvents = false;
+    public boolean logCommands = false;
 
     static String str(Properties p, String key, String def)
     {
@@ -124,6 +132,7 @@ final class Config
         this.timeSource = str(p, "time.source", "auto").toLowerCase(Locale.ROOT);
         this.readBatch = Math.max(10, integer(p, "reader.batch", this.readBatch));
         this.session = integer(p, "reader.session", -1);
+        this.noReadReconnectSec = Math.max(0, integer(p, "reader.noReadReconnectSec", this.noReadReconnectSec));
         String pw = str(p, "antenna.power.dbm", "");
         if (!pw.isEmpty())
         {
@@ -155,6 +164,8 @@ final class Config
         this.logDir = str(p, "log.dir", this.logDir);
         this.logMaxBytes = integer(p, "log.maxBytes", this.logMaxBytes);
         this.logFiles = integer(p, "log.files", this.logFiles);
+        this.logEvents = Boolean.parseBoolean(str(p, "log.events", "false"));
+        this.logCommands = Boolean.parseBoolean(str(p, "log.commands", "false"));
     }
 }
 
@@ -189,9 +200,17 @@ public class ZebraGate
 
     // A reader timestamp further than this from the FX9600's own clock is not trusted.
     // Processing can lag far behind with hundreds of tags (14 s seen on the test reader), so this is wide.
-    private static final long READER_TIME_MAX_SKEW_MS = 120000;
+    // A reader timestamp is believed if it is at most this far ahead of the FX9600 clock and at most
+    // READER_TIME_MAX_LAG_MS behind it (processing has been seen to lag over 30 s on a starved FX9600).
+    private static final long READER_TIME_MAX_AHEAD_MS = 10000;
+    private static final long READER_TIME_MAX_LAG_MS = 600000;
 
-    static final String VERSION = "3.0.8";
+    static boolean plausibleReaderTime(long readerMs, long nowMs)
+    {
+        return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
+    }
+
+    static final String VERSION = "3.0.9";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -462,13 +481,13 @@ public class ZebraGate
             if (st != null && st.Year >= 2000)
             {
                 long utc = systemTimeToEpochMs(st, ZoneOffset.UTC);
-                if (Math.abs(utc - nowMs) <= READER_TIME_MAX_SKEW_MS)
+                if (plausibleReaderTime(utc, nowMs))
                 {
                     noteReaderTimeMode("reader timestamp (UTC)");
                     return noteDelay(utc, nowMs);
                 }
                 long local = systemTimeToEpochMs(st, this.zone);
-                if (Math.abs(local - nowMs) <= READER_TIME_MAX_SKEW_MS)
+                if (plausibleReaderTime(local, nowMs))
                 {
                     noteReaderTimeMode("reader timestamp (local time)");
                     return noteDelay(local, nowMs);
@@ -1008,6 +1027,7 @@ public class ZebraGate
                 }
                 long hostMs = System.currentTimeMillis();
                 this.maxBatch = Math.max(this.maxBatch, newTags.length);
+                this.lastReaderReadMs = hostMs;
                 for (TagData td : newTags)
                 {
                     if (td == null)
@@ -1375,6 +1395,26 @@ public class ZebraGate
         return "ok";
     }
 
+    /**
+     * Polls (tag.db.get, temperature, info.time query, login, plain queries) are not logged unless
+     * log.commands=true: the settings page polls every 2 s, and log writes are slow on the FX9600.
+     * Settings (name=value), event registration and profile save are always logged.
+     */
+    boolean logCommand(String line)
+    {
+        String l = line.trim().toLowerCase(Locale.ROOT);
+        if (l.startsWith("tag.db.get"))
+        {
+            return false;   // replies can be long
+        }
+        if (config.logCommands)
+        {
+            return true;
+        }
+        return l.contains("=") || l.contains("register_event") || l.contains("profile.save") || l.contains("trigger_event")
+            || l.startsWith("tag.db.purge");
+    }
+
     // ---------------------------------------------------------------- FX9500 reader settings
 
     // Filled from the reader at connect (main thread), read by the command threads.
@@ -1383,6 +1423,8 @@ public class ZebraGate
     private volatile int[] readerPowerTenths = new int[Config.MAX_ANTENNAS + 1];
     // Set by a command thread when a setting that needs the reader changed; the main loop reconnects.
     private volatile boolean readerSettingsChanged = false;
+    // FX9600 clock of the latest batch of reads (main thread); reset at every connect.
+    private long lastReaderReadMs = System.currentTimeMillis();
     private final Object configFileLock = new Object();
 
     int portCount()
@@ -1692,8 +1734,7 @@ public class ZebraGate
                     {
                         continue;
                     }
-                    // tag.db replies can be long; log only the first line.
-                    if (!fromClient.trim().toLowerCase(Locale.ROOT).startsWith("tag.db.get"))
+                    if (logCommand(fromClient))
                     {
                         printMessage("'" + fromClient.trim() + "' -> '" + reply + "'");
                     }
@@ -1885,7 +1926,7 @@ public class ZebraGate
                 try
                 {
                     // Pings are counted in the status line instead of being logged one by one.
-                    if (isEvent() && !"ping".equals(msg))
+                    if (isEvent() && config.logEvents && !"ping".equals(msg))
                     {
                         this.Print(" -> " + this.remoteaddr + ":" + this.remoteport, msg);
                     }
@@ -1985,7 +2026,12 @@ public class ZebraGate
                                 : new SiritCommandThreadHandler(this.port, bundle);
                             handler.setDaemon(true);
 
-                            printMessage("connection accepted from " + bundle.name);
+                            // The results service and the settings page open a short command connection
+                            // for every poll: log those only with log.commands=true.
+                            if (this.port == EVENT_PORT || config.logCommands)
+                            {
+                                printMessage("connection accepted from " + bundle.name);
+                            }
                             socketBundles.put(bundle.remoteport, bundle);
                             bundle.startSender();
                             handler.start();
@@ -2257,6 +2303,7 @@ public class ZebraGate
                 + (ai == null ? "all" : config.muxSequence));
         }
         this.timeDiagLeft = this.readerTimeDisabled ? 0 : 5;
+        this.lastReaderReadMs = System.currentTimeMillis();
         // Assume running; only an INVENTORY_STOP_EVENT turns this off.
         this.isInventoryRunning = true;
         this.inventoryStoppedAtMs = 0;
@@ -2474,6 +2521,12 @@ public class ZebraGate
 
                     processTags(r);
                     SocketCleanUp();
+                    if (config.noReadReconnectSec > 0 && !this.reconnectRequested
+                        && System.currentTimeMillis() - this.lastReaderReadMs >= config.noReadReconnectSec * 1000L)
+                    {
+                        this.reconnectReason = "no reads for " + config.noReadReconnectSec + " s (reader.noReadReconnectSec)";
+                        this.reconnectRequested = true;
+                    }
                     if (this.readerSettingsChanged)
                     {
                         // Simplest safe way to apply antenna settings: connect again (all settings are

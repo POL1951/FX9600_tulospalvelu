@@ -60,6 +60,13 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   A change reconnects the reader (settings are applied at connect). Unknown `name=value` settings get
   `error.parser.unknown_variable` (not ok). Event registration is per event connection id (FX9500 way);
   connection ids come from a counter.
+- 3.0.8 on the test reader: page works (antenna 1 set to 20.0 dBm), no NoSuchFieldError with the platform jar,
+  getReadTags much faster, BUT reader timestamps unusable again (processing time) and reads stopped for good
+  after ~4 min while connected/inventory running. Log showed the FX9600 starved: each log line ~1 s, events
+  30 s behind (reader timestamps correct but beyond the 120 s skew limit later), the page's 5 s command timeout
+  expiring (many "socket write failed"). 3.0.9: `reader.noReadReconnectSec` (default 60) reconnects; events and
+  poll commands are no longer logged (`log.events`, `log.commands`); reader timestamps accepted up to 10 s
+  ahead / 10 min behind.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -76,7 +83,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.8.txt` (folder `package_input_3.0.8`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.9.txt` (folder `package_input_3.0.9`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
