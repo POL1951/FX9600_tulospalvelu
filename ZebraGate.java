@@ -1420,6 +1420,7 @@ public class ZebraGate
     // Filled from the reader at connect (main thread), read by the command threads.
     private volatile int readerPortCount = 0;          // 0 = not known yet
     private volatile int readerMaxPowerTenths = 0;     // 0 = not known yet
+    private volatile int readerMinPowerTenths = 0;     // 0 = not known yet
     private volatile int[] readerPowerTenths = new int[Config.MAX_ANTENNAS + 1];
     // Set by a command thread when a setting that needs the reader changed; the main loop reconnects.
     private volatile boolean readerSettingsChanged = false;
@@ -1579,7 +1580,8 @@ public class ZebraGate
                 return "error.parser.read_only";
             }
             Long v = parseLongOrNull(value);
-            if (v == null || v < 0 || v > maxPowerTenths())
+            // 0 = not set; otherwise within the reader's power table (FX9600: 100..292 = 10.0..29.2 dBm).
+            if (v == null || v < 0 || v > maxPowerTenths() || (v > 0 && v < this.readerMinPowerTenths))
             {
                 return "error.parser.invalid_value";
             }
@@ -2171,6 +2173,7 @@ public class ZebraGate
         }
         double scale = table[table.length - 1] > 100 ? 100.0 : 1.0;
         this.readerMaxPowerTenths = (int) Math.round(table[table.length - 1] / scale * 10);
+        this.readerMinPowerTenths = (int) Math.round(table[0] / scale * 10);
         printMessage("Antennas " + ids.length + ", transmit power range " + (table[0] / scale) + " - "
             + (table[table.length - 1] / scale) + " dBm, " + table.length + " steps");
 
