@@ -64,6 +64,18 @@ final class Config
 
     public String configFile = "/apps/ZebraGate.config";
 
+    // FX9500-style settings (the "Lukijan asetukset" PC page), saved with reader.profile.save(...).
+    // Transmit power per antenna in 0.1 dBm (index = antenna number), 0 = not set (antenna.power.dbm
+    // or the reader's own). Replaced as a whole.
+    public static final int MAX_ANTENNAS = 16;
+    public volatile int[] antennaPowerTenths = new int[MAX_ANTENNAS + 1];
+    // Antennas used for inventory, "1 2 3 4"; empty = every antenna.
+    public volatile String muxSequence = "";
+    // FX9500 setup.tag_volume (e.g. "4_8"): sets the Gen2 tag population. Empty = reader's own.
+    public volatile String tagVolume = "";
+    // Name answered to reader.profile.active.
+    public String profileName = "zebragate";
+
     // Logging
     public String logDir = "/apps";
     public int logMaxBytes = 1000000;
@@ -124,6 +136,20 @@ final class Config
                 System.out.println("WARNING: could not parse antenna.power.dbm='" + pw + "', the reader's own power is used");
             }
         }
+        int[] tenths = new int[MAX_ANTENNAS + 1];
+        for (int i = 1; i <= MAX_ANTENNAS; i++)
+        {
+            tenths[i] = Math.max(0, integer(p, "antennas." + i + ".conducted_power", 0));
+        }
+        this.antennaPowerTenths = tenths;
+        this.muxSequence = ZebraGate.normalizeMux(str(p, "antennas.mux_sequence", ""));
+        this.tagVolume = str(p, "setup.tag_volume", "");
+        if (!this.tagVolume.isEmpty() && ZebraGate.tagPopulation(this.tagVolume) <= 0)
+        {
+            System.out.println("WARNING: could not parse setup.tag_volume='" + this.tagVolume + "', ignored");
+            this.tagVolume = "";
+        }
+        this.profileName = str(p, "reader.profile.name", this.profileName);
         this.pingRequiresReader = Boolean.parseBoolean(str(p, "ping.requiresReader", "true"));
         this.simTags = str(p, "sim.tags", "");
         this.logDir = str(p, "log.dir", this.logDir);
@@ -165,7 +191,7 @@ public class ZebraGate
     // Processing can lag far behind with hundreds of tags (14 s seen on the test reader), so this is wide.
     private static final long READER_TIME_MAX_SKEW_MS = 120000;
 
-    static final String VERSION = "3.0.7";
+    static final String VERSION = "3.0.8";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -601,7 +627,7 @@ public class ZebraGate
     {
         public void sendPing()
         {
-            if (!rfidConfig.sendPing)
+            if (!anyWants(EV_PING))
             {
                 return;
             }
@@ -619,7 +645,7 @@ public class ZebraGate
             }
             statPings.incrementAndGet();
             // Same text as ZebraGate 2.x sends (accepted by Visy); the results service does not use ping.
-            EventsPrint("ping");
+            EventsPrint(EV_PING, "ping");
         }
 
         public void eventReadNotify(RfidReadEvents e)
@@ -821,14 +847,14 @@ public class ZebraGate
         present = new TagState(tagId, seenMs, hostMs, antenna, count);
         this.presentTags.put(tagId, present);
         statArrives.incrementAndGet();
-        if (rfidConfig.sendArrive)
+        if (anyWants(EV_ARRIVE))
         {
             // Arrive and depart of one pass share the resend window: the depart of a reported arrive is
             // still sent.
             if (resendAllowed(this.lastEventMs, tagId, hostMs))
             {
                 present.reported = true;
-                EventsPrint(tagMessage("event.tag.arrive", present, true));
+                EventsPrint(EV_ARRIVE, tagMessage("event.tag.arrive", present, true));
             }
         }
     }
@@ -844,9 +870,13 @@ public class ZebraGate
             {
                 it.remove();
                 statDeparts.incrementAndGet();
-                if (rfidConfig.sendDepart && (t.reported || resendAllowed(this.lastEventMs, t.tagId, hostNowMs)))
+                if (anyWants(EV_DEPART) && (t.reported || resendAllowed(this.lastEventMs, t.tagId, hostNowMs)))
                 {
-                    EventsPrint(tagMessage("event.tag.depart", t, false));
+                    if (t.reported && config.resendMinSec > 0)
+                    {
+                        this.lastEventMs.put(t.tagId, hostNowMs);   // the window runs from the latest report
+                    }
+                    EventsPrint(EV_DEPART, tagMessage("event.tag.depart", t, false));
                 }
             }
         }
@@ -1010,11 +1040,34 @@ public class ZebraGate
         }
     }
 
-    public void EventsPrint(String msg)
+    static final int EV_ARRIVE = 1;
+    static final int EV_DEPART = 2;
+    static final int EV_PING = 3;
+
+    static boolean wants(SocketBundle sb, int kind)
+    {
+        return kind == EV_ARRIVE ? sb.wantArrive : kind == EV_DEPART ? sb.wantDepart : sb.wantPing;
+    }
+
+    /** True if some live event connection has registered this event. */
+    boolean anyWants(int kind)
     {
         for (SocketBundle sb : this.socketBundles.values())
         {
-            if (sb.isEvent() && sb.alive)
+            if (sb.isEvent() && sb.alive && wants(sb, kind))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Sends an event to every event connection that registered it. */
+    public void EventsPrint(int kind, String msg)
+    {
+        for (SocketBundle sb : this.socketBundles.values())
+        {
+            if (sb.isEvent() && sb.alive && wants(sb, kind))
             {
                 sb.QueueForSend(msg);
             }
@@ -1044,11 +1097,8 @@ public class ZebraGate
     /** Runtime settings changed by the command channel. */
     public class RFIDConfig
     {
-        // FX9500 sends nothing until the client registers events. The results service registers
-        // event.tag.depart only.
-        public volatile boolean sendArrive = false;
-        public volatile boolean sendDepart = false;
-        public volatile boolean sendPing = false;
+        // FX9500 sends nothing until the client registers events (per event connection, see
+        // SocketBundle.wantArrive etc.). The results service registers event.tag.depart only.
 
         // Replaced as a whole, so readers always see a consistent list.
         public volatile List<TagField> arriveFields = Collections.unmodifiableList(
@@ -1171,24 +1221,43 @@ public class ZebraGate
         {
             boolean on = lower.startsWith("reader.register_event");
             String ev = eventName(cmd);
-            if ("arrive".equals(ev))
-            {
-                rfidConfig.sendArrive = on;
-            }
-            else if ("depart".equals(ev))
-            {
-                rfidConfig.sendDepart = on;
-            }
-            else if ("ping".equals(ev))
-            {
-                rfidConfig.sendPing = on;
-            }
-            else
+            if (ev == null)
             {
                 printMessage("ignoring unknown event in '" + cmd + "'");
                 return "ok";
             }
-            printMessage((on ? "registered" : "unregistered") + " event " + ev);
+            // reader.register_event(31, event.tag.depart): only event connection 31 gets it (FX9500).
+            // Without an id (old ZebraGate clients) every event connection gets it.
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\(\\s*(\\d+)\\s*,").matcher(cmd);
+            Integer id = m.find() ? Integer.valueOf(m.group(1)) : null;
+            int count = 0;
+            for (SocketBundle sb : this.socketBundles.values())
+            {
+                if (!sb.isEvent() || !sb.alive || (id != null && sb.id != id))
+                {
+                    continue;
+                }
+                if ("arrive".equals(ev))
+                {
+                    sb.wantArrive = on;
+                }
+                else if ("depart".equals(ev))
+                {
+                    sb.wantDepart = on;
+                }
+                else
+                {
+                    sb.wantPing = on;
+                }
+                count++;
+            }
+            if (id != null && count == 0)
+            {
+                printMessage("WARNING: no event connection with id " + id + " for '" + cmd + "'");
+                return "error.parser.invalid_value";
+            }
+            printMessage((on ? "registered" : "unregistered") + " event " + ev
+                + (id != null ? " for event connection " + id : " for every event connection (" + count + ")"));
             return "ok";
         }
 
@@ -1262,6 +1331,12 @@ public class ZebraGate
             return "ok";
         }
 
+        String settingReply = readerSettingCommand(cmd, lower);
+        if (settingReply != null)
+        {
+            return settingReply;
+        }
+
         if (lower.startsWith("info.time"))
         {
             int eq = cmd.indexOf('=');
@@ -1290,8 +1365,302 @@ public class ZebraGate
             return "ok ZebraGate " + VERSION;
         }
 
+        if (cmd.indexOf('=') >= 0 && !cmd.contains("("))
+        {
+            // A setting ZebraGate does not have: say so, so that a settings tool does not think it was saved.
+            printMessage("WARNING: unknown setting refused: '" + cmd + "'");
+            return "error.parser.unknown_variable";
+        }
         printMessage("unknown command answered with ok: '" + cmd + "'");
         return "ok";
+    }
+
+    // ---------------------------------------------------------------- FX9500 reader settings
+
+    // Filled from the reader at connect (main thread), read by the command threads.
+    private volatile int readerPortCount = 0;          // 0 = not known yet
+    private volatile int readerMaxPowerTenths = 0;     // 0 = not known yet
+    private volatile int[] readerPowerTenths = new int[Config.MAX_ANTENNAS + 1];
+    // Set by a command thread when a setting that needs the reader changed; the main loop reconnects.
+    private volatile boolean readerSettingsChanged = false;
+    private final Object configFileLock = new Object();
+
+    int portCount()
+    {
+        int n = this.readerPortCount;
+        return n > 0 ? Math.min(n, Config.MAX_ANTENNAS) : 4;
+    }
+
+    int maxPowerTenths()
+    {
+        int m = this.readerMaxPowerTenths;
+        return m > 0 ? m : 330;
+    }
+
+    /** "1, 2  3" -> "1 2 3"; anything that is not a number is dropped. */
+    static String normalizeMux(String text)
+    {
+        StringBuilder sb = new StringBuilder();
+        for (String w : text.trim().split("[\\s,]+"))
+        {
+            if (w.matches("\\d+"))
+            {
+                sb.append(sb.length() > 0 ? " " : "").append(Integer.parseInt(w));
+            }
+        }
+        return sb.toString();
+    }
+
+    /** FX9500 setup.tag_volume ("1", "4_8", "1024_2048") -> Gen2 tag population (upper value). 0 = invalid. */
+    static int tagPopulation(String volume)
+    {
+        String v = volume.trim();
+        if (!v.matches("\\d+(_\\d+)?"))
+        {
+            return 0;
+        }
+        String[] parts = v.split("_");
+        try
+        {
+            int n = Integer.parseInt(parts[parts.length - 1]);
+            return n >= 1 && n <= 32767 ? n : 0;
+        }
+        catch (NumberFormatException e)
+        {
+            return 0;
+        }
+    }
+
+    /** Antennas used for inventory (from antennas.mux_sequence), or null = every antenna. */
+    short[] muxAntennas()
+    {
+        String mux = config.muxSequence;
+        if (mux.isEmpty())
+        {
+            return null;
+        }
+        String[] w = mux.split(" ");
+        short[] ids = new short[w.length];
+        for (int i = 0; i < w.length; i++)
+        {
+            ids[i] = Short.parseShort(w[i]);
+        }
+        return ids;
+    }
+
+    private void settingsChanged(String what)
+    {
+        printMessage(what + " (applied to the reader now; saved only with reader.profile.save)");
+        this.readerSettingsChanged = true;
+    }
+
+    /**
+     * FX9500 commands of the "Lukijan asetukset" PC page: antennas.*, setup.tag_volume, reader.profile.*,
+     * reader.login. Returns null if the command is not one of them.
+     */
+    String readerSettingCommand(String cmd, String lower)
+    {
+        int eq = cmd.indexOf('=');
+        String name = (eq < 0 ? lower : lower.substring(0, eq)).trim();
+        String value = eq < 0 ? null : cmd.substring(eq + 1).trim();
+
+        if (name.startsWith("reader.login"))
+        {
+            return "ok";   // no users on ZebraGate
+        }
+        if (name.equals("reader.profile.active"))
+        {
+            return value == null ? "ok " + config.profileName : "ok";
+        }
+        if (name.startsWith("reader.profile.save"))
+        {
+            String err = saveConfigFile();
+            return err == null ? "ok" : err;
+        }
+        if (name.equals("antennas.port_count"))
+        {
+            return value == null ? "ok " + portCount() : "error.parser.read_only";
+        }
+        if (name.equals("antennas.max_set_conducted_power"))
+        {
+            return value == null ? "ok " + maxPowerTenths() : "error.parser.read_only";
+        }
+        if (name.equals("antennas.mux_sequence"))
+        {
+            if (value == null)
+            {
+                String mux = config.muxSequence;
+                if (mux.isEmpty())
+                {
+                    StringBuilder sb = new StringBuilder();
+                    for (int i = 1; i <= portCount(); i++)
+                    {
+                        sb.append(i > 1 ? " " : "").append(i);
+                    }
+                    mux = sb.toString();
+                }
+                return "ok " + mux;
+            }
+            String mux = normalizeMux(value);
+            if (mux.isEmpty())
+            {
+                return "error.parser.invalid_value";
+            }
+            for (String w : mux.split(" "))
+            {
+                int a = Integer.parseInt(w);
+                if (a < 1 || a > portCount())
+                {
+                    return "error.parser.invalid_value";
+                }
+            }
+            config.muxSequence = mux;
+            settingsChanged("antennas.mux_sequence set to '" + mux + "'");
+            return "ok";
+        }
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("antennas\\.(\\d+)\\.(conducted_power|advanced\\.computed_conducted_power)").matcher(name);
+        if (m.matches())
+        {
+            int a = Integer.parseInt(m.group(1));
+            if (a < 1 || a > Config.MAX_ANTENNAS)
+            {
+                return "error.parser.invalid_value";
+            }
+            boolean computed = !m.group(2).equals("conducted_power");
+            if (value == null)
+            {
+                return "ok " + (computed ? this.readerPowerTenths[a] : config.antennaPowerTenths[a]);
+            }
+            if (computed)
+            {
+                return "error.parser.read_only";
+            }
+            Long v = parseLongOrNull(value);
+            if (v == null || v < 0 || v > maxPowerTenths())
+            {
+                return "error.parser.invalid_value";
+            }
+            int[] t = config.antennaPowerTenths.clone();
+            t[a] = v.intValue();
+            config.antennaPowerTenths = t;
+            settingsChanged("antenna " + a + " power set to " + v + " (0.1 dBm" + (v == 0 ? ", 0 = antenna.power.dbm or the reader's own" : "") + ")");
+            return "ok";
+        }
+        if (name.equals("setup.tag_volume"))
+        {
+            if (value == null)
+            {
+                return "ok " + config.tagVolume;
+            }
+            if (tagPopulation(value) <= 0)
+            {
+                return "error.parser.invalid_value";
+            }
+            config.tagVolume = value;
+            settingsChanged("setup.tag_volume set to " + value + " (Gen2 tag population " + tagPopulation(value) + ")");
+            return "ok";
+        }
+        return null;
+    }
+
+    /**
+     * reader.profile.save(...): writes the settings that can be changed by command into the config file,
+     * replacing the existing lines (a commented "#key=" line too) and adding the missing ones at the end.
+     * Returns null on success, else the error reply.
+     */
+    String saveConfigFile()
+    {
+        LinkedHashMap<String, String> values = new LinkedHashMap<>();
+        values.put("tag.depart.timeoutMs", String.valueOf(config.departTimeoutMs));
+        values.put("tag.resend.minSec", String.valueOf(config.resendMinSec));
+        values.put("antennas.mux_sequence", config.muxSequence);
+        values.put("setup.tag_volume", config.tagVolume);
+        int[] t = config.antennaPowerTenths;
+        for (int i = 1; i <= Config.MAX_ANTENNAS; i++)
+        {
+            if (t[i] > 0 || i <= portCount())
+            {
+                values.put("antennas." + i + ".conducted_power", String.valueOf(t[i]));
+            }
+        }
+
+        synchronized (this.configFileLock)
+        {
+            File file = new File(config.configFile);
+            try
+            {
+                byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+                String text = new String(bytes, "ISO-8859-1");
+                String nl = text.contains("\r\n") ? "\r\n" : "\n";
+                List<String> lines = new ArrayList<>(Arrays.asList(text.split("\r?\n", -1)));
+                if (!lines.isEmpty() && lines.get(lines.size() - 1).isEmpty())
+                {
+                    lines.remove(lines.size() - 1);
+                }
+                Set<String> done = new HashSet<>();
+                // First a real "key=" line, then a commented "#key=" line.
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    for (int i = 0; i < lines.size(); i++)
+                    {
+                        String l = lines.get(i).trim();
+                        if (pass == 1)
+                        {
+                            if (!l.startsWith("#"))
+                            {
+                                continue;
+                            }
+                            l = l.substring(1).trim();
+                        }
+                        else if (l.startsWith("#"))
+                        {
+                            continue;
+                        }
+                        int e = l.indexOf('=');
+                        if (e <= 0)
+                        {
+                            continue;
+                        }
+                        String key = l.substring(0, e).trim();
+                        if (values.containsKey(key) && !done.contains(key))
+                        {
+                            lines.set(i, key + "=" + values.get(key));
+                            done.add(key);
+                        }
+                    }
+                }
+                boolean header = false;
+                for (Map.Entry<String, String> en : values.entrySet())
+                {
+                    if (!done.contains(en.getKey()))
+                    {
+                        if (!header)
+                        {
+                            lines.add("");
+                            lines.add("# Saved with reader.profile.save (Lukijan asetukset). Power in 0.1 dBm, 0 = not set.");
+                            header = true;
+                        }
+                        lines.add(en.getKey() + "=" + en.getValue());
+                    }
+                }
+                StringBuilder sb = new StringBuilder();
+                for (String l : lines)
+                {
+                    sb.append(l).append(nl);
+                }
+                File tmp = new File(file.getPath() + ".tmp");
+                java.nio.file.Files.write(tmp.toPath(), sb.toString().getBytes("ISO-8859-1"));
+                java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                printMessage("Settings saved to " + file + ": " + values);
+                return null;
+            }
+            catch (Throwable e)
+            {
+                printMessage("WARNING: could not save settings to " + file + ": " + e);
+                return "error.profile.save_failed";
+            }
+        }
     }
 
     public class SiritCommandThreadHandler extends Thread
@@ -1395,9 +1764,21 @@ public class ZebraGate
      * One client connection. Event messages are put in a bounded queue and written by the
      * connection's own sender thread, so a slow or dead client never blocks tag processing.
      */
+    private final java.util.concurrent.atomic.AtomicInteger connectionIds = new java.util.concurrent.atomic.AtomicInteger();
+
+    /** Unique id for "event.connection id = N" (1..9999, then wraps). */
+    int nextConnectionId()
+    {
+        return 1 + Math.floorMod(connectionIds.getAndIncrement(), 9999);
+    }
+
     public class SocketBundle
     {
         public volatile boolean alive;
+        // Events registered for this event connection (reader.register_event(id, ...)), like the FX9500.
+        public volatile boolean wantArrive;
+        public volatile boolean wantDepart;
+        public volatile boolean wantPing;
         public int id;
         public int localport;
         public int remoteport;
@@ -1418,7 +1799,7 @@ public class ZebraGate
             this.socket = socket;
             this.socket.setKeepAlive(true);
             this.socket.setTcpNoDelay(true);
-            this.id = socket.getPort() % 100;
+            this.id = nextConnectionId();
             this.localport = socket.getLocalPort();
             this.remoteport = socket.getPort();
             this.remoteaddr = socket.getInetAddress().getHostAddress();
@@ -1701,7 +2082,7 @@ public class ZebraGate
         }
 
         applyAntennaPower(r);
-        applySession(r);
+        applySingulation(r);
 
         // Add listener that only wakes up the main thread
         r.Events.addEventsListener(this.eventsHandler);
@@ -1710,12 +2091,23 @@ public class ZebraGate
     }
 
     /**
-     * Sets the transmit power of every antenna to antenna.power.dbm (the nearest value the reader
-     * supports). The reader gives its power table in 1/100 dBm (e.g. 1000 = 10.00 dBm).
-     * Failure is logged only: the reader keeps its own power.
+     * Sets the transmit power of each antenna: antennas.N.conducted_power (0.1 dBm) if set, else
+     * antenna.power.dbm, else the reader's own. The nearest value the reader supports is used; the
+     * reader gives its power table in 1/100 dBm (e.g. 1000 = 10.00 dBm). Failure is logged only.
      */
     private void applyAntennaPower(RFIDReader r)
     {
+        short[] ids;
+        try
+        {
+            ids = r.Config.Antennas.getAvailableAntennas();
+            this.readerPortCount = ids.length;
+        }
+        catch (Throwable t)
+        {
+            printMessage("WARNING: could not read the antenna list: " + t);
+            return;
+        }
         int[] table;
         try
         {
@@ -1732,80 +2124,103 @@ public class ZebraGate
             return;
         }
         double scale = table[table.length - 1] > 100 ? 100.0 : 1.0;
-        printMessage("Transmit power range " + (table[0] / scale) + " - " + (table[table.length - 1] / scale) + " dBm, "
-            + table.length + " steps");
+        this.readerMaxPowerTenths = (int) Math.round(table[table.length - 1] / scale * 10);
+        printMessage("Antennas " + ids.length + ", transmit power range " + (table[0] / scale) + " - "
+            + (table[table.length - 1] / scale) + " dBm, " + table.length + " steps");
 
-        if (Double.isNaN(config.antennaPowerDbm))
+        int[] tenths = config.antennaPowerTenths;
+        for (short id : ids)
         {
-            logAntennaPower(r, table, scale, "reader's own setting (antenna.power.dbm not set)");
-            return;
-        }
-
-        int best = 0;
-        for (int i = 1; i < table.length; i++)
-        {
-            if (Math.abs(table[i] / scale - config.antennaPowerDbm) < Math.abs(table[best] / scale - config.antennaPowerDbm))
+            double dbm = id >= 1 && id < tenths.length && tenths[id] > 0 ? tenths[id] / 10.0 : config.antennaPowerDbm;
+            if (Double.isNaN(dbm))
             {
-                best = i;
+                continue;
             }
-        }
-
-        try
-        {
-            for (short id : r.Config.Antennas.getAvailableAntennas())
+            int best = 0;
+            for (int i = 1; i < table.length; i++)
+            {
+                if (Math.abs(table[i] / scale - dbm) < Math.abs(table[best] / scale - dbm))
+                {
+                    best = i;
+                }
+            }
+            try
             {
                 Antennas.AntennaRfConfig rf = r.Config.Antennas.getAntennaRfConfig(id);
                 rf.setTransmitPowerIndex(best);
                 r.Config.Antennas.setAntennaRfConfig(id, rf);
             }
-            logAntennaPower(r, table, scale, "set from antenna.power.dbm=" + config.antennaPowerDbm);
+            catch (Throwable t)
+            {
+                printMessage("WARNING: could not set antenna " + id + " power to " + (table[best] / scale) + " dBm: " + t);
+            }
         }
-        catch (Throwable t)
-        {
-            printMessage("WARNING: could not set antenna power to " + (table[best] / scale) + " dBm: " + t);
-        }
+        logAntennaPower(r, ids, table, scale);
     }
 
-    private void applySession(RFIDReader r)
+    /** Gen2 session (reader.session) and tag population (setup.tag_volume) for every antenna. */
+    private void applySingulation(RFIDReader r)
     {
-        if (config.session < 0 || config.session > 3)
+        boolean setSession = config.session >= 0 && config.session <= 3;
+        int population = config.tagVolume.isEmpty() ? 0 : tagPopulation(config.tagVolume);
+        if (!setSession && population <= 0)
         {
             return;
         }
         try
         {
-            SESSION sess = SESSION.GetSession(config.session);
             for (short id : r.Config.Antennas.getAvailableAntennas())
             {
                 Antennas.SingulationControl sc = r.Config.Antennas.getSingulationControl(id);
-                sc.setSession(sess);
+                if (setSession)
+                {
+                    sc.setSession(SESSION.GetSession(config.session));
+                }
+                if (population > 0)
+                {
+                    sc.setTagPopulation((short) population);
+                }
                 r.Config.Antennas.setSingulationControl(id, sc);
             }
-            printMessage("Gen2 session set to S" + config.session + " on every antenna");
+            printMessage("Singulation set on every antenna:" + (setSession ? " session S" + config.session : "")
+                + (population > 0 ? " tag population " + population + " (setup.tag_volume=" + config.tagVolume + ")" : ""));
         }
         catch (Throwable t)
         {
-            printMessage("WARNING: could not set Gen2 session S" + config.session + ": " + t);
+            printMessage("WARNING: could not set singulation (session/tag population): " + t);
         }
     }
 
-    private void logAntennaPower(RFIDReader r, int[] table, double scale, String source)
+    private void logAntennaPower(RFIDReader r, short[] ids, int[] table, double scale)
     {
+        int[] tenths = new int[Config.MAX_ANTENNAS + 1];
         try
         {
             StringBuilder sb = new StringBuilder();
-            for (short id : r.Config.Antennas.getAvailableAntennas())
+            for (short id : ids)
             {
                 int idx = r.Config.Antennas.getAntennaRfConfig(id).getTransmitPowerIndex();
+                boolean ok = idx >= 0 && idx < table.length;
+                if (ok && id >= 1 && id <= Config.MAX_ANTENNAS)
+                {
+                    tenths[id] = (int) Math.round(table[idx] / scale * 10);
+                }
                 sb.append(" antenna ").append(id).append('=')
-                    .append(idx >= 0 && idx < table.length ? String.valueOf(table[idx] / scale) : "index " + idx).append(" dBm");
+                    .append(ok ? String.valueOf(table[idx] / scale) : "index " + idx).append(" dBm");
             }
-            printMessage("Transmit power:" + sb + " (" + source + ")");
+            this.readerPowerTenths = tenths;
+            printMessage("Transmit power:" + sb);
         }
         catch (Throwable t)
         {
             printMessage("WARNING: could not read antenna power: " + t);
         }
+    }
+
+    private AntennaInfo muxInfo()
+    {
+        short[] ids = muxAntennas();
+        return ids == null ? null : new AntennaInfo(ids);
     }
 
     private void startInventory(RFIDReader r) throws InvalidUsageException, OperationFailureException
@@ -1819,7 +2234,7 @@ public class ZebraGate
             ti.StartTrigger.setTriggerType(START_TRIGGER_TYPE.START_TRIGGER_TYPE_IMMEDIATE);
             ti.StopTrigger.setTriggerType(STOP_TRIGGER_TYPE.STOP_TRIGGER_TYPE_IMMEDIATE);
             ti.setTagReportTrigger(1);
-            r.Actions.Inventory.perform(null, ti, null);
+            r.Actions.Inventory.perform(null, ti, muxInfo());
             started = true;
             printMessage("Inventory started, every tag reported at once (tag report trigger 1)");
         }
@@ -1829,8 +2244,17 @@ public class ZebraGate
         }
         if (!started)
         {
-            r.Actions.Inventory.perform();
-            printMessage("Inventory started with the reader's default reporting");
+            AntennaInfo ai = muxInfo();
+            if (ai == null)
+            {
+                r.Actions.Inventory.perform();
+            }
+            else
+            {
+                r.Actions.Inventory.perform(null, null, ai);
+            }
+            printMessage("Inventory started with the reader's default reporting, antennas "
+                + (ai == null ? "all" : config.muxSequence));
         }
         this.timeDiagLeft = this.readerTimeDisabled ? 0 : 5;
         // Assume running; only an INVENTORY_STOP_EVENT turns this off.
@@ -2050,6 +2474,14 @@ public class ZebraGate
 
                     processTags(r);
                     SocketCleanUp();
+                    if (this.readerSettingsChanged)
+                    {
+                        // Simplest safe way to apply antenna settings: connect again (all settings are
+                        // applied at connect). Tags present keep their state; the gap is a second or two.
+                        this.readerSettingsChanged = false;
+                        this.reconnectReason = "reader settings changed by a client";
+                        this.reconnectRequested = true;
+                    }
 
                     long now = System.currentTimeMillis();
                     if (this.reconnectRequested || now - lastWatchdogMs >= WATCHDOG_INTERVAL_MS)

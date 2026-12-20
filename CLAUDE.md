@@ -51,6 +51,15 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   from its previous report (events and tag.db.get_and_purge kept separately; suppressed count in STATUS).
   Commands `tag.reporting.resend_time[=s]` (ZebraGate's own) and `tag.reporting.depart_time[=ms]` (FX9500)
   change them until restart.
+- 3.0.8: commands of Pentti's "Lukijan asetukset" PC page (C:\Sirit\ReaderConfig\main.cpp):
+  reader.login (ok), reader.profile.active (`reader.profile.name`, default zebragate), reader.profile.save(x)
+  (rewrites those keys in the config file, commented `#key=` lines too), antennas.port_count,
+  antennas.max_set_conducted_power, antennas.mux_sequence (AntennaInfo for inventory),
+  antennas.N.conducted_power (0.1 dBm, 0 = antenna.power.dbm / reader's own),
+  antennas.N.advanced.computed_conducted_power (actual), setup.tag_volume (Gen2 tag population).
+  A change reconnects the reader (settings are applied at connect). Unknown `name=value` settings get
+  `error.parser.unknown_variable` (not ok). Event registration is per event connection id (FX9500 way);
+  connection ids come from a counter.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -67,7 +76,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.7.txt` (folder `package_input_3.0.7`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.8.txt` (folder `package_input_3.0.8`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
