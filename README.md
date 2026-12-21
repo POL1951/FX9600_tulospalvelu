@@ -33,6 +33,12 @@ kuin FX9500:n kanssa.
 - **Depart** lähtee, kun tunnistetta ei ole luettu `tag.depart.timeoutMs` millisekuntiin (oletus 2000,
   sama kuin FX9500).
 
+## Lataus
+
+Uusin versio (3.0.15) kansiossa [`dist/`](dist/):
+- [ZebraGate_3.0.15.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.15.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
+- [ZebraGate.jar](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate.jar): pelkkä ohjelma (esim. simulaatioon PC:llä tai käsin vaihtoon `/apps/ZebraGate.jar`)
+
 ## Asennus lukijaan
 
 1. Paketti on `ZebraGate_3.0.x.deb`. Se rakennetaan userAppPackageBuilderilla tiedostosta
