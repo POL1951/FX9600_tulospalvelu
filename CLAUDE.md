@@ -59,7 +59,7 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   antennas.N.advanced.computed_conducted_power (actual), setup.tag_volume (Gen2 tag population).
   A change reconnects the reader (settings are applied at connect). Unknown `name=value` settings get
   `error.parser.unknown_variable` (not ok). Event registration is per event connection id (FX9500 way);
-  connection ids come from a counter.
+  connection ids come from a counter (1..99, see 3.0.14).
 - 3.0.8 on the test reader: page works (antenna 1 set to 20.0 dBm), no NoSuchFieldError with the platform jar,
   getReadTags much faster, BUT reader timestamps unusable again (processing time) and reads stopped for good
   after ~4 min while connected/inventory running. Log showed the FX9600 starved: each log line ~1 s, events
@@ -81,6 +81,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
 - 3.0.12 still failed with ONE tag: ZebraGate log showed the failing attempts open 50008 and then send no
   depart_fields at all (one attempt even registered and still gave up). Cause unknown; 3.0.13 keys
   socketBundles by a serial (not remote port) and logs every command / tag.db poll / id with log.commands=true.
+- FOUND (3.0.13 log): failing attempts got ids >= 100 (112, 154, 325, 996...), the one with id 93 worked.
+  The results software cannot handle 3-digit connection ids. 3.0.14: ids 1..99, skipping ids of live event
+  connections. Do not change this.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -97,7 +100,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.13.txt` (folder `package_input_3.0.13`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.14.txt` (folder `package_input_3.0.14`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

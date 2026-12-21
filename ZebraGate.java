@@ -219,7 +219,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.13";
+    static final String VERSION = "3.0.14";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -2034,10 +2034,31 @@ public class ZebraGate
     private final java.util.concurrent.atomic.AtomicInteger bundleSerial = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger connectionIds = new java.util.concurrent.atomic.AtomicInteger();
 
-    /** Unique id for "event.connection id = N" (1..9999, then wraps). */
-    int nextConnectionId()
+    /**
+     * Id for "event.connection id = N": 1..99, not used by a live event connection. The results software
+     * fails to open the connection when the id has three digits or more (ids 112..1012 failed, 93 worked;
+     * ZebraGate 3.0.0-3.0.7 used port % 100 and the FX9500 gave 31).
+     */
+    synchronized int nextConnectionId()
     {
-        return 1 + Math.floorMod(connectionIds.getAndIncrement(), 9999);
+        for (int tries = 0; tries < 99; tries++)
+        {
+            int id = 1 + Math.floorMod(connectionIds.getAndIncrement(), 99);
+            boolean used = false;
+            for (SocketBundle sb : this.socketBundles.values())
+            {
+                if (sb.isEvent() && sb.alive && sb.id == id)
+                {
+                    used = true;
+                    break;
+                }
+            }
+            if (!used)
+            {
+                return id;
+            }
+        }
+        return 1 + Math.floorMod(connectionIds.getAndIncrement(), 99);
     }
 
     public class SocketBundle
