@@ -1,0 +1,138 @@
+# ZebraGate 3.x – tulospalveluversio (FX9500-emulointi Zebra FX9600 -lukijassa)
+
+ZebraGate on Java-sovellus, joka ajetaan Zebra FX9600 -RFID-lukijassa. Se lukee tunnisteet lukijalta
+ja näyttää ulospäin samalta kuin vanha **FX9500 / Sirit INfinity 610**. Tulospalveluohjelma ja
+"Lukijan asetukset" -sivu toimivat FX9600:n kanssa ilman muutoksia, samoilla porteilla ja komennoilla
+kuin FX9500:n kanssa.
+
+```
+ Tunnisteet ──> FX9600-lukija ──LLRP 5084──> ZebraGate ──TCP 50007/50008──> Tulospalvelu (PC)
+                                                     └─────────────────────> Lukijan asetukset (PC)
+```
+
+## Mitä ZebraGate tekee
+
+- **Lukee tunnisteet** jatkuvasti lukijan antenneilta (Zebra RFID API3 / LLRP). Lukeminen ei tarvitse
+  start- tai stop-komentoja.
+- **Portti 50007 (komennot)**: vastaa FX9500:n komentoihin, esimerkiksi
+  - `tag.db.get_and_purge()` / `tag.db.get()` / `tag.db.purge()`: tunnistemuisti, yksi rivi tunnistetta kohden
+    (`tag_id`, `first`, `last`, `antenna`, `repeat`),
+  - `reader.register_event(<id>, event.tag.depart)` / `event.tag.arrive`: tapahtumien tilaus,
+  - `tag.reporting.depart_fields`, `tag.reporting.arrive_fields`, `tag.reporting.depart_time`,
+  - `info.time` (kellon luku ja asetus), `version.sw`, `modem.diag.current_temperature`,
+  - Lukijan asetukset -sivun komennot: `antennas.mux_sequence`, `antennas.N.conducted_power`,
+    `antennas.max_set_conducted_power`, `antennas.port_count`, `setup.tag_volume`,
+    `reader.profile.active`, `reader.profile.save(...)`, `reader.login(...)`.
+- **Portti 50008 (tapahtumat)**: lähettää ensin `event.connection id = NN` ja sen jälkeen tilatut
+  tapahtumat, esimerkiksi `event.tag.depart tag_id=0x..., last=2026-12-21T15:26:04.647, antenna=1`.
+  Jokainen yhteys saa vain itse tilaamansa tapahtumat. Yhteyksiä saa olla useita yhtä aikaa.
+- **Tunniste** on aina koko EPC muodossa `0x` + heksat isoilla kirjaimilla. Suodatusta ei ole oletuksena.
+- **Aikaleima** on hetki, jolloin *lukija* näki tunnisteen (lukijan oma aikaleima), paikallisena aikana
+  muodossa `yyyy-MM-ddTHH:mm:ss.SSS`. Tulospalvelun `info.time=` ei muuta lukijan kelloa: ZebraGate
+  muistaa eron PC:n kelloon ja lisää sen kaikkiin lähetettäviin aikoihin.
+- **Depart** lähtee, kun tunnistetta ei ole luettu `tag.depart.timeoutMs` millisekuntiin (oletus 2000,
+  sama kuin FX9500).
+
+## Asennus lukijaan
+
+1. Paketti on `ZebraGate_3.0.x.deb`. Se rakennetaan userAppPackageBuilderilla tiedostosta
+   `package_input_3.0.x.txt`. Kansiossa `package_input_3.0.x` ovat jar, config ja start/stop-skriptit,
+   ja skripteissä on oltava Unix-rivinvaihdot (LF).
+2. **Pysäytä vanha versio ensin** (ssh `rfidadm`-tunnuksella). Muuten uusi ei käynnisty, koska vanha
+   pitää portit ja lukituksen:
+   ```
+   sh /apps/stop_ZebraGate.sh
+   ps | grep java          # jos java on vielä käynnissä: kill -9 <pid>
+   ```
+3. Asenna `.deb` lukijan web-käyttöliittymän sovellussivulta ja käynnistä sovellus. Käsin käynnistys
+   onnistuu komennolla `sh /apps/start_ZebraGate.sh &`.
+4. Tarkista, että oikea versio käynnistyi:
+   ```
+   grep -E "starting|FATAL" /apps/ZebraGate.log | tail -3
+   ```
+
+Asennus korvaa tiedoston `/apps/ZebraGate.config`. Omat asetukset kannattaa siksi pitää tiedostossa
+`/apps/ZebraGate.settings` (katso alla), jota asennus ei muuta.
+
+`start_ZebraGate.sh` käyttää lukijan omaa RFID-kirjastoa (`/mnt/platform/lib/Symbol.RFID.API3.jar`) ja
+käynnistää ohjelman uudelleen, jos se kaatuu.
+
+## Asetukset
+
+Asetukset luetaan kahdesta tiedostosta. Jälkimmäinen voittaa:
+
+1. `/apps/ZebraGate.config` tulee paketin mukana. Siinä on kaikki asetukset selityksineen.
+2. `/apps/ZebraGate.settings` sisältää omat asetukset. Lukijan asetukset -sivun "Tallenna myös
+   profiiliin" kirjoittaa tähän tiedostoon, ja sitä voi muokata myös käsin. Se säilyy pakettiasennusten yli.
+
+Muutokset tulevat voimaan, kun ZebraGate käynnistetään uudelleen. Sivulta tehdyt muutokset tulevat
+voimaan heti.
+
+| Asetus | Oletus | Selitys |
+|---|---|---|
+| `host.ip` | 192.168.0.88 | Lukijan oma IP-osoite |
+| `tag.depart.timeoutMs` | 2000 | Depart, kun tunnistetta ei ole luettu näin moneen ms:iin |
+| `tag.resend.minSec` | 0 | Sama tunniste ilmoitetaan uudelleen vasta näin monen sekunnin päästä (0 = joka ohitus) |
+| `antennas.mux_sequence` | (kaikki) | Käytettävät antennit, esim. `1 2` |
+| `antennas.N.conducted_power` | 0 | Antennin N teho 0,1 dBm:n yksiköissä (150 = 15,0 dBm). FX9600: 100–292. 0 = lukijan oma |
+| `antenna.power.dbm` | – | Kaikkien antennien teho dBm:inä (jos antennikohtaista ei ole) |
+| `setup.tag_volume` | – | Arvioitu tunnistemäärä kentässä (`1`, `1_4`, `4_8` … `1024_2048`) |
+| `reader.session` | – | Gen2-sessio 0–3. 1 tai 2 vähentää saman tunnisteen toistolukuja |
+| `reader.noReadReconnectSec` | 60 | Jos lukuja ei tule näin moneen sekuntiin, yhteys lukijaan avataan uudelleen (0 = pois) |
+| `time.zone` | Europe/Helsinki | Aikavyöhyke, kunnes tulospalvelu lähettää `info.time=` |
+| `time.source` | auto | `auto` = lukijan aikaleima, `host` = käsittelyhetki |
+| `led.onRead` | false | Sovellus-LED palaa vihreänä, kun lukuja tulee. Vaatii `reader.admin.user` ja `reader.admin.password` (vain lukijan omaan tiedostoon, ei GitHubiin) |
+| `log.commands` / `log.events` | false | Kirjaa lokiin kaikki komennot / tapahtumat (vianetsintään) |
+| `tag.raw.prefix`, `tag.raw.length.min/max` | – | Valinnainen tunnistesuodatin |
+
+Esimerkki `/apps/ZebraGate.settings`:
+```
+antennas.mux_sequence=1
+antennas.1.conducted_power=150
+tag.resend.minSec=30
+```
+
+## Käyttö
+
+- **Tulospalvelu**: lukijan osoitteeksi FX9600:n IP. Muita muutoksia ei tarvita.
+- **Lukijan asetukset** -sivu: lukijan osoitteeksi FX9600:n IP. Salasanalla ei ole merkitystä.
+  Asetukset-välilehdellä säädetään antennit, tehot, tag_volume ja depart_time. Tunnisteet-välilehti
+  näyttää luennat reaaliajassa. Pidä sivu auki vain säätäessä, koska se kyselee lukijaa 2 sekunnin välein.
+- Pidä lukijan oma web-käyttöliittymä suljettuna kilpailun aikana. Se kuormittaa lukijan prosessoria
+  ja muistia.
+
+## Lokit ja vianetsintä
+
+Loki on `/apps/ZebraGate.log` (kierrätetään, 5 × 1 MB). Hyödyllisiä komentoja:
+
+```
+grep -E "starting|FATAL" /apps/ZebraGate.log | tail -3          # versio ja käynnistys
+grep STATUS /apps/ZebraGate.log | tail -3                        # tila minuutin välein
+grep -E "WARNING|ERROR|problem" /apps/ZebraGate.log | tail -20   # ongelmat
+grep "Transmit power:" /apps/ZebraGate.log | tail -1             # antennien todelliset tehot
+```
+
+STATUS-rivin tärkeimmät kentät:
+- `reads`, `arrives` ja `departs`: luvut ja tapahtumat
+- `timestamps`: `reader timestamp (UTC)` on oikein
+- `maxDelayMs`: suurin viive luvusta käsittelyyn
+- `eventClients` ja `commandClients`: avoimet yhteydet
+- `reconnects`: lukijaan avatut uudet yhteydet
+
+Tunnetut asiat:
+- Tulospalvelu hyväksyy vain kaksinumeroisen yhteystunnuksen. ZebraGate antaa siksi aina tunnuksen
+  väliltä 10–99.
+- Tulospalvelu odottaa vastausta vain noin 0,5 s. ZebraGate vastaa ensin ja kirjoittaa lokin vasta
+  sen jälkeen, joten hitaat vastaukset näkyvät lokissa rivinä `slow reply`.
+- FX9600:ssa on vähän vapaata muistia. Lukija ja web-käyttöliittymä kilpailevat samasta prosessorista.
+
+## Kehittäjälle
+
+- Koko ohjelma on tiedostossa `ZebraGate.java`. Lukija ajaa Java 8:aa, joten käännös tehdään
+  komennolla `javac --release 8`. Valmiit komentosarjat ovat `jc.bat` (käännös), `ja.bat` (jar) ja
+  `j.bat` (ajo).
+- **Simulaatio ilman lukijaa**: lisää config-kopioon `sim.tags=0x...,0x...` ja `log.dir=.` ja aja
+  `java -jar ZebraGate.jar oma.config`. Simuloidut tunnisteet tulevat ja menevät, joten tulospalvelua
+  ja asetussivua voi testata PC:llä.
+- Protokollan yksityiskohdat ja versiohistoria ovat tiedostossa `CLAUDE.md`. Testityökalu on
+  `tools/sirit_client_emulator.py`.
