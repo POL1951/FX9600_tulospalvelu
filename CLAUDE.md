@@ -72,6 +72,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   local config only, own thread, at most one call a second). reader.profile.save now writes
   `ZebraGate.settings` next to the config (loaded after it, overrides it), because installing a .deb replaces
   /apps/ZebraGate.config.
+- 3.0.11: the results software sometimes failed "Sirit-yhteyden avaaminen" (it waits ~0.5 s per reply):
+  log writes (~1 s each on the starved FX9600) were done before replying. Logging is now asynchronous
+  (`AsyncLogStream`, queue + writer thread, drops lines when full) and commands reply before logging.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -88,7 +91,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.10.txt` (folder `package_input_3.0.10`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.11.txt` (folder `package_input_3.0.11`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

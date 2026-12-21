@@ -219,12 +219,86 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.10";
+    static final String VERSION = "3.0.11";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
 
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS");
+
+    /**
+     * Log writes go through a queue to their own thread, so that no thread ever waits for the flash:
+     * on a starved FX9600 one log line took about a second, which made command replies so late that
+     * the results software gave up opening the connection (it waits only about 0.5 s).
+     * If the queue is full, lines are dropped and the count is written later.
+     */
+    static final class AsyncLogStream extends OutputStream
+    {
+        private final LinkedBlockingQueue<byte[]> queue = new LinkedBlockingQueue<>(20000);
+        private final AtomicLong dropped = new AtomicLong();
+
+        AsyncLogStream(final OutputStream target)
+        {
+            Thread t = new Thread("LogWriter")
+            {
+                @Override
+                public void run()
+                {
+                    while (true)
+                    {
+                        try
+                        {
+                            byte[] b = queue.take();
+                            target.write(b);
+                            long d = dropped.getAndSet(0);
+                            if (d > 0)
+                            {
+                                target.write(("[log: " + d + " writes dropped, log queue full]\n").getBytes("ISO-8859-1"));
+                            }
+                        }
+                        catch (InterruptedException e)
+                        {
+                            return;
+                        }
+                        catch (Throwable e)
+                        {
+                            // nowhere to report a log failure; keep going
+                        }
+                    }
+                }
+            };
+            t.setDaemon(true);
+            t.start();
+        }
+
+        @Override
+        public void write(int b)
+        {
+            write(new byte[] { (byte) b }, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len)
+        {
+            if (!this.queue.offer(Arrays.copyOfRange(b, off, off + len)))
+            {
+                this.dropped.incrementAndGet();
+            }
+        }
+    }
+
+    /** Gives the log writer thread a moment before the JVM ends. */
+    static void letLogDrain()
+    {
+        try
+        {
+            Thread.sleep(1500);
+        }
+        catch (InterruptedException e)
+        {
+            // ending anyway
+        }
+    }
 
     static final class RotatingLogStream extends OutputStream
     {
@@ -1845,11 +1919,12 @@ public class ZebraGate
                     {
                         continue;
                     }
+                    // Reply first, then log.
+                    this.bundle.sendNow(reply);
                     if (logCommand(fromClient))
                     {
                         printMessage("'" + fromClient.trim() + "' -> '" + reply + "'");
                     }
-                    this.bundle.sendNow(reply);
                 }
             }
             catch (SocketException e)
@@ -2825,7 +2900,7 @@ public class ZebraGate
                             }
                         }
                         System.out.flush();
-
+                        letLogDrain();
                         Runtime.getRuntime().halt(3);
                     }
                 }
@@ -2880,7 +2955,7 @@ public class ZebraGate
         try
         {
             RotatingLogStream log = new RotatingLogStream(new File(config.logDir), "ZebraGate.log", config.logMaxBytes, config.logFiles);
-            PrintStream ps = new PrintStream(log, true);
+            PrintStream ps = new PrintStream(new AsyncLogStream(log), true);
             System.setOut(ps);
             System.setErr(ps);
         }
@@ -2910,6 +2985,7 @@ public class ZebraGate
             if (instanceLock == null)
             {
                 app.printMessage("FATAL: another ZebraGate instance is already running (" + lockFile + " is locked). Exiting.");
+                letLogDrain();
                 System.exit(2);
             }
         }
