@@ -219,7 +219,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.12";
+    static final String VERSION = "3.0.13";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -1955,6 +1955,12 @@ public class ZebraGate
                     {
                         printMessage("'" + fromClient.trim() + "' -> '" + reply + "'");
                     }
+                    else if (config.logCommands)
+                    {
+                        // tag.db replies: count only (they can be long).
+                        int lines = reply.split("\r\n", -1).length - 1;
+                        printMessage("'" + fromClient.trim() + "' -> ok, " + lines + " tag lines, " + tookMs + " ms");
+                    }
                 }
             }
             catch (SocketException e)
@@ -1995,6 +2001,10 @@ public class ZebraGate
             {
                 // The client learns its connection id from this line and uses it in reader.register_event(id, ...).
                 this.bundle.sendNow("event.connection id = " + this.bundle.id);
+                if (config.logCommands)
+                {
+                    printMessage("sent 'event.connection id = " + this.bundle.id + "'");
+                }
                 String fromClient;
                 while (running && (fromClient = this.bundle.reader.readLine()) != null)
                 {
@@ -2021,6 +2031,7 @@ public class ZebraGate
      * One client connection. Event messages are put in a bounded queue and written by the
      * connection's own sender thread, so a slow or dead client never blocks tag processing.
      */
+    private final java.util.concurrent.atomic.AtomicInteger bundleSerial = new java.util.concurrent.atomic.AtomicInteger();
     private final java.util.concurrent.atomic.AtomicInteger connectionIds = new java.util.concurrent.atomic.AtomicInteger();
 
     /** Unique id for "event.connection id = N" (1..9999, then wraps). */
@@ -2248,7 +2259,9 @@ public class ZebraGate
                             {
                                 printMessage("connection accepted from " + bundle.name);
                             }
-                            socketBundles.put(bundle.remoteport, bundle);
+                            // Keyed by a serial number: the same remote port can be in use towards 50007 and
+                            // 50008 at once, and a port is soon reused by a new connection.
+                            socketBundles.put(bundleSerial.incrementAndGet(), bundle);
                             bundle.startSender();
                             handler.start();
                         }

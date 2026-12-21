@@ -78,6 +78,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
 - 3.0.11 did not fix it. Capture shows the client waits for its tag.db.get_and_purge() reply while connecting;
   processTags held tagLock through every getReadTags/timestamp call (seconds with many tags). 3.0.12: SDK
   calls and timestamps outside tagLock, lock only per batch update; replies >= 300 ms logged as "slow reply".
+- 3.0.12 still failed with ONE tag: ZebraGate log showed the failing attempts open 50008 and then send no
+  depart_fields at all (one attempt even registered and still gave up). Cause unknown; 3.0.13 keys
+  socketBundles by a serial (not remote port) and logs every command / tag.db poll / id with log.commands=true.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -94,7 +97,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.12.txt` (folder `package_input_3.0.12`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.13.txt` (folder `package_input_3.0.13`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
