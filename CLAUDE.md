@@ -75,6 +75,9 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
 - 3.0.11: the results software sometimes failed "Sirit-yhteyden avaaminen" (it waits ~0.5 s per reply):
   log writes (~1 s each on the starved FX9600) were done before replying. Logging is now asynchronous
   (`AsyncLogStream`, queue + writer thread, drops lines when full) and commands reply before logging.
+- 3.0.11 did not fix it. Capture shows the client waits for its tag.db.get_and_purge() reply while connecting;
+  processTags held tagLock through every getReadTags/timestamp call (seconds with many tags). 3.0.12: SDK
+  calls and timestamps outside tagLock, lock only per batch update; replies >= 300 ms logged as "slow reply".
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -91,7 +94,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.11.txt` (folder `package_input_3.0.11`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.12.txt` (folder `package_input_3.0.12`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

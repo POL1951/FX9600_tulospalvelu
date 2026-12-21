@@ -219,7 +219,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.11";
+    static final String VERSION = "3.0.12";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -1096,50 +1096,73 @@ public class ZebraGate
     }
 
     /** Drains the SDK's tag buffer. Main thread only. */
+    /**
+     * Drains the SDK's tag buffer. Main thread only. The SDK calls and timestamp parsing are done
+     * without tagLock; the lock is held only to update the tag state of one batch, so command threads
+     * (tag.db.get_and_purge) never wait for the reader. Holding it through the whole drain made
+     * get_and_purge replies seconds late with many tags, and the results software gave up connecting.
+     */
     private void processTags(RFIDReader r)
     {
-        synchronized (this.tagLock)
+        for (int batch = 0; batch < MAX_READ_BATCHES; batch++)
         {
-            for (int batch = 0; batch < MAX_READ_BATCHES; batch++)
+            long t0 = System.nanoTime();
+            TagData[] newTags = r.Actions.getReadTags(config.readBatch);
+            this.nsGetReadTags += System.nanoTime() - t0;
+            if (newTags == null || newTags.length == 0)
             {
-                long t0 = System.nanoTime();
-                TagData[] newTags = r.Actions.getReadTags(config.readBatch);
-                this.nsGetReadTags += System.nanoTime() - t0;
-                if (newTags == null || newTags.length == 0)
+                break;
+            }
+            long hostMs = System.currentTimeMillis();
+            this.maxBatch = Math.max(this.maxBatch, newTags.length);
+            this.lastReaderReadMs = hostMs;
+
+            int n = newTags.length;
+            String[] ids = new String[n];
+            int[] antennas = new int[n];
+            long[] seen = new long[n];
+            int[] counts = new int[n];
+            long t1 = System.nanoTime();
+            for (int i = 0; i < n; i++)
+            {
+                TagData td = newTags[i];
+                if (td == null)
                 {
-                    break;
+                    continue;
                 }
-                long hostMs = System.currentTimeMillis();
-                this.maxBatch = Math.max(this.maxBatch, newTags.length);
-                this.lastReaderReadMs = hostMs;
-                for (TagData td : newTags)
+                try
                 {
-                    if (td == null)
-                    {
-                        continue;
-                    }
-                    int count = 1;
-                    try
-                    {
-                        count = Math.max(1, (int) td.getTagSeenCount());
-                    }
-                    catch (Throwable t)
-                    {
-                        count = 1;
-                    }
-                    long t1 = System.nanoTime();
-                    long seen = readerSeenMs(td, hostMs);
-                    long t2 = System.nanoTime();
-                    handleRead(td.getTagID(), td.getAntennaID(), seen, hostMs, count);
-                    this.nsTimestamps += t2 - t1;
-                    this.nsHandle += System.nanoTime() - t2;
+                    counts[i] = Math.max(1, (int) td.getTagSeenCount());
                 }
-                heartbeat("processTags");
-                if (newTags.length < config.readBatch)
+                catch (Throwable t)
                 {
-                    break;
+                    counts[i] = 1;
+                }
+                seen[i] = readerSeenMs(td, hostMs);
+                ids[i] = td.getTagID();
+                antennas[i] = td.getAntennaID();
+            }
+            long t2 = System.nanoTime();
+            this.nsTimestamps += t2 - t1;
+            synchronized (this.tagLock)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    if (ids[i] != null)
+                    {
+                        handleRead(ids[i], antennas[i], seen[i], hostMs, counts[i]);
+                    }
                 }
             }
+            this.nsHandle += System.nanoTime() - t2;
+            heartbeat("processTags");
+            if (n < config.readBatch)
+            {
+                break;
+            }
+        }
+        synchronized (this.tagLock)
+        {
             processDeparted(System.currentTimeMillis());
         }
     }
@@ -1914,6 +1937,7 @@ public class ZebraGate
                 String fromClient;
                 while (running && (fromClient = this.bundle.reader.readLine()) != null)
                 {
+                    long startNs = System.nanoTime();
                     String reply = handleCommand(fromClient, this.bundle);
                     if (reply == null)
                     {
@@ -1921,6 +1945,12 @@ public class ZebraGate
                     }
                     // Reply first, then log.
                     this.bundle.sendNow(reply);
+                    long tookMs = (System.nanoTime() - startNs) / 1000000;
+                    if (tookMs >= 300)
+                    {
+                        // The results software waits only about 0.5 s for a reply.
+                        printMessage("WARNING: slow reply " + tookMs + " ms to '" + fromClient.trim() + "'");
+                    }
                     if (logCommand(fromClient))
                     {
                         printMessage("'" + fromClient.trim() + "' -> '" + reply + "'");
