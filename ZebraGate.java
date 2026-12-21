@@ -219,7 +219,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.14";
+    static final String VERSION = "3.0.15";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -2035,15 +2035,15 @@ public class ZebraGate
     private final java.util.concurrent.atomic.AtomicInteger connectionIds = new java.util.concurrent.atomic.AtomicInteger();
 
     /**
-     * Id for "event.connection id = N": 1..99, not used by a live event connection. The results software
-     * fails to open the connection when the id has three digits or more (ids 112..1012 failed, 93 worked;
-     * ZebraGate 3.0.0-3.0.7 used port % 100 and the FX9500 gave 31).
+     * Id for "event.connection id = N": always two digits, 10..99, not used by a live event connection.
+     * The results software fails to open the connection unless the id has exactly two digits (ids 112..1012
+     * and 4 failed, 26..93 worked; the FX9500 gave 31).
      */
     synchronized int nextConnectionId()
     {
-        for (int tries = 0; tries < 99; tries++)
+        for (int tries = 0; tries < 90; tries++)
         {
-            int id = 1 + Math.floorMod(connectionIds.getAndIncrement(), 99);
+            int id = 10 + Math.floorMod(connectionIds.getAndIncrement(), 90);
             boolean used = false;
             for (SocketBundle sb : this.socketBundles.values())
             {
@@ -2058,7 +2058,7 @@ public class ZebraGate
                 return id;
             }
         }
-        return 1 + Math.floorMod(connectionIds.getAndIncrement(), 99);
+        return 10 + Math.floorMod(connectionIds.getAndIncrement(), 90);
     }
 
     public class SocketBundle
