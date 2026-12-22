@@ -101,8 +101,8 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   (1/1000/high). Input not permitting = `readingPaused`: inventory stopped on purpose, connections stay open, never
   LOST; STATUS `inventory=paused(GPI 1)`. GPI event wakes the main loop, state polled every 2 s, 50 ms debounce; an
   unreadable GPI at connect = reading permitted, later = last state kept. Pulse: tag not in presentTags (and
-  tag.resend.minSec, own map); a new tag extends a running pulse. All GPIO SDK calls on the main thread. Tested
-  only against stub SDK classes, not on the reader.
+  tag.resend.minSec, own map); a new tag extends a running pulse. All GPIO SDK calls on the main thread. Pentti
+  ran it on the reader 2026-12-22: GPI 1 read at start, GPO 1 lamp works (connector pins: README).
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
