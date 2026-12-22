@@ -89,6 +89,13 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   `reader.noReadProbeSec` (60) instead checks without stopping inventory (getRadioPowerState over LLRP) and
   reconnects only if that fails or the radio is off. A reader that answers but silently reads nothing cannot
   be told apart from an empty field.
+- 3.0.17: Pentti wants NO automatic restarts; a lost reader must be shown to the operator.
+  `reader.autoRestart` (default false): after the first successful connect, any fault (disconnect event,
+  isConnected false, inventory stopped 10 s, failed probe, exception) -> state LOST: SDK disconnected, all
+  client sockets closed, new ones refused (results software shows the connection failed), LED red with
+  led.onRead. A new 50008 connection while LOST is refused but makes the main loop try the reader once.
+  Settings-page changes still reconnect (operator action). At start it retries until the first connect.
+  ZebraGate.noRestart file (written at start when autoRestart=false) stops start_ZebraGate.sh restarting the JVM.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -105,7 +112,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.16.txt` (folder `package_input_3.0.16`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.17.txt` (folder `package_input_3.0.17`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

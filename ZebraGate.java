@@ -55,6 +55,18 @@ final class Config
     // Reconnect only if the query fails or the radio is off. 0 = off.
     public int noReadProbeSec = 60;
 
+    // false (default since 3.0.17): nothing restarts by itself. Once the reader connection has worked, any
+    // fault (lost connection, inventory stopped, failed probe) leaves the reader disconnected: ZebraGate closes
+    // every client connection and refuses new ones, so the results software shows that the connection was lost,
+    // and the application LED turns red (if led.onRead is set up). The operator gets reading going again by
+    // opening the connection in the results software again (an event connection to 50008 makes ZebraGate try
+    // the reader once; that first attempt is refused, the next one works if the reader came back). The
+    // watchdog's JVM halt and crashes are not restarted by start_ZebraGate.sh either (ZebraGate.noRestart).
+    // Only a reconnect asked by a settings change (operator) is still done. At program start ZebraGate keeps
+    // trying until the first connection succeeds (the reader may still be booting).
+    // true = the 3.0.16 behaviour: reconnect with back-off, restart inventory, supervisor restarts the JVM.
+    public boolean autoRestart = false;
+
     // Light the reader's application (user) LED green while tags are being read. Needs the reader's
     // admin login (reader management); the password is kept only in the config file on the reader.
     public boolean ledOnRead = false;
@@ -146,6 +158,7 @@ final class Config
         this.session = integer(p, "reader.session", -1);
         this.noReadReconnectSec = Math.max(0, integer(p, "reader.noReadReconnectSec", this.noReadReconnectSec));
         this.noReadProbeSec = Math.max(0, integer(p, "reader.noReadProbeSec", this.noReadProbeSec));
+        this.autoRestart = Boolean.parseBoolean(str(p, "reader.autoRestart", "false"));
         this.ledOnRead = Boolean.parseBoolean(str(p, "led.onRead", "false"));
         this.rmUser = str(p, "reader.admin.user", this.rmUser);
         this.rmPassword = str(p, "reader.admin.password", "");
@@ -226,7 +239,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.16";
+    static final String VERSION = "3.0.17";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -447,6 +460,16 @@ public class ZebraGate
     private final AtomicLong statDbPolls = new AtomicLong();
     private volatile long lastPingSuppressedLogMs = 0;
     private volatile String readerState = "DISCONNECTED";
+    // Manual mode (reader.autoRestart=false): true until the reader is connected, and again after a fault.
+    // While true, client connections are refused.
+    private volatile boolean readerDown = true;
+    private volatile boolean everConnected = false;
+    // Set by a new event connection while the reader is down: try the reader once.
+    private volatile boolean operatorRetry = false;
+    private volatile String downReason = "not connected yet";
+    // The reconnect was asked by a settings change (operator), not by a fault.
+    private volatile boolean settingsReconnect = false;
+    private volatile String lastProblem = "";
 
     private boolean isReaderHealthy()
     {
@@ -811,6 +834,49 @@ public class ZebraGate
             {
                 printMessage("ERROR in eventStatusNotify: " + t);
             }
+        }
+    }
+
+    /**
+     * Manual mode after a fault: close every client connection (the results software sees the connection
+     * lost), keep the reader disconnected and wait until an event connection asks for a retry.
+     */
+    private void waitForOperator()
+    {
+        printMessage("READER CONNECTION LOST: " + this.downReason + ". Reading stopped; NOT restarting automatically"
+            + " (reader.autoRestart=false). Client connections closed and refused until the results software"
+            + " opens its connection again.");
+        for (SocketBundle sb : this.socketBundles.values())
+        {
+            sb.close();
+        }
+        long lastStatusMs = System.currentTimeMillis();
+        while (running && !this.operatorRetry)
+        {
+            heartbeat("lost");
+            try
+            {
+                readWakeup.poll(LOOP_INTERVAL_MS, TimeUnit.MILLISECONDS);
+            }
+            catch (InterruptedException e)
+            {
+                return;
+            }
+            synchronized (this.tagLock)
+            {
+                processDeparted(System.currentTimeMillis());
+            }
+            SocketCleanUp();
+            long now = System.currentTimeMillis();
+            if (now - lastStatusMs >= STATUS_INTERVAL_MS)
+            {
+                lastStatusMs = now;
+                logStatus();
+            }
+        }
+        if (this.operatorRetry)
+        {
+            printMessage("Results software opened its connection: trying the reader once");
         }
     }
 
@@ -1586,6 +1652,11 @@ public class ZebraGate
                         Thread.sleep(lit ? 900 : 200);
                         long now = System.currentTimeMillis();
                         boolean reading = now - lastTagReadMs < 1000;
+                        boolean lost = !config.autoRestart && readerDown && everConnected;
+                        if (lost)
+                        {
+                            reading = true;   // red instead of green, kept lit
+                        }
                         if (!reading)
                         {
                             lit = false;   // the LED goes off by itself when its 1 s runs out
@@ -1613,7 +1684,7 @@ public class ZebraGate
                             rm = m;
                             printMessage("Read LED: reader management login ok");
                         }
-                        rm.setUserLED(new LedInfo(LED_COLOR.LED_GREEN, 1, false));
+                        rm.setUserLED(new LedInfo(lost ? LED_COLOR.LED_RED : LED_COLOR.LED_GREEN, 1, false));
                         lit = true;
                     }
                     catch (InterruptedException e)
@@ -2275,6 +2346,32 @@ public class ZebraGate
                     while (running)
                     {
                         Socket s = serverSocket.accept();
+                        if (!config.autoRestart && readerDown && config.simTags.isEmpty())
+                        {
+                            // Reader is down: refuse, so the results software shows the connection failed.
+                            // An event connection is the results software opening its connection = operator
+                            // asks for reading: try the reader once (after a fault; at start it keeps trying).
+                            boolean retry = this.port == EVENT_PORT && everConnected;
+                            if (retry)
+                            {
+                                operatorRetry = true;
+                                readWakeup.offer(Boolean.TRUE);
+                            }
+                            if (this.port == EVENT_PORT || config.logCommands)
+                            {
+                                printMessage("connection from " + s.getRemoteSocketAddress() + " refused: reader is down ("
+                                    + downReason + ")" + (retry ? ", trying the reader again" : ""));
+                            }
+                            try
+                            {
+                                s.close();
+                            }
+                            catch (IOException e)
+                            {
+                                // ignore
+                            }
+                            continue;
+                        }
                         try
                         {
                             SocketBundle bundle = new SocketBundle(s);
@@ -2704,6 +2801,10 @@ public class ZebraGate
         {
             long stoppedFor = System.currentTimeMillis() - this.inventoryStoppedAtMs;
 
+            if (!config.autoRestart && (this.inventoryStoppedAtMs == 0 || stoppedFor >= INVENTORY_RESTART_MS))
+            {
+                return "inventory has been stopped for " + (stoppedFor / 1000) + " s";
+            }
             if (this.inventoryStoppedAtMs == 0 || stoppedFor >= INVENTORY_RESTART_MS)
             {
                 printMessage("WARNING: inventory has been stopped for " + (stoppedFor / 1000) + " s, restarting it");
@@ -2795,6 +2896,7 @@ public class ZebraGate
             RFIDReader r = null;
             this.reconnectRequested = false;
             this.reconnectReason = "";
+            this.lastProblem = "";
 
             try
             {
@@ -2803,6 +2905,11 @@ public class ZebraGate
                 startInventory(r);
 
                 this.readerState = "CONNECTED";
+                this.readerDown = false;
+                this.everConnected = true;
+                this.operatorRetry = false;
+                this.settingsReconnect = false;
+                this.downReason = "";
                 printMessage("Reader connected and inventory started. Host: " + config.hostIp + ":" + config.hostPort);
                 backoffMs = RECONNECT_MIN_MS;
 
@@ -2817,7 +2924,7 @@ public class ZebraGate
 
                     processTags(r);
                     SocketCleanUp();
-                    if (config.noReadReconnectSec > 0 && !this.reconnectRequested
+                    if (config.autoRestart && config.noReadReconnectSec > 0 && !this.reconnectRequested
                         && System.currentTimeMillis() - this.lastReaderReadMs >= config.noReadReconnectSec * 1000L)
                     {
                         this.reconnectReason = "no reads for " + config.noReadReconnectSec + " s (reader.noReadReconnectSec)";
@@ -2845,6 +2952,7 @@ public class ZebraGate
                         this.readerSettingsChanged = false;
                         this.reconnectReason = "reader settings changed by a client";
                         this.reconnectRequested = true;
+                        this.settingsReconnect = true;
                     }
 
                     long now = System.currentTimeMillis();
@@ -2855,6 +2963,7 @@ public class ZebraGate
                         if (reason != null)
                         {
                             printMessage("Reader connection problem: " + reason);
+                            this.lastProblem = reason;
                             break;
                         }
                     }
@@ -2869,10 +2978,12 @@ public class ZebraGate
             {
                 printMessage("Connecting to RFID reader failed. Hostname: " + config.hostIp + ", port: " + config.hostPort
                     + ". " + e.getStatusDescription() + " " + e.getVendorMessage());
+                this.lastProblem = "reader operation failed: " + e.getStatusDescription();
             }
             catch (InvalidUsageException e)
             {
                 printMessage("Reader API usage error: " + e.getInfo() + " " + e.getVendorMessage());
+                this.lastProblem = "reader API usage error: " + e.getInfo();
             }
             catch (InterruptedException e)
             {
@@ -2882,9 +2993,24 @@ public class ZebraGate
             {
                 printMessage("ERROR in main loop: " + t);
                 t.printStackTrace();
+                this.lastProblem = "error: " + t;
             }
 
             this.reader = null;
+            boolean byOperator = this.settingsReconnect && this.lastProblem.equals("reader settings changed by a client");
+            this.settingsReconnect = false;
+            if (!config.autoRestart && this.everConnected && !byOperator && running)
+            {
+                // No automatic restart: stay disconnected until the operator opens the connection again.
+                this.readerDown = true;
+                this.operatorRetry = false;
+                this.downReason = this.lastProblem.isEmpty() ? "reader connection lost" : this.lastProblem;
+                this.readerState = "LOST";
+                safeDisconnect(r);
+                this.readerState = "LOST";
+                waitForOperator();
+                continue;
+            }
             safeDisconnect(r);
 
             if (!running)
@@ -3123,6 +3249,24 @@ public class ZebraGate
             app.printMessage("ERROR: uncaught exception in thread " + th.getName() + ": " + ex);
             ex.printStackTrace();
         });
+
+        // start_ZebraGate.sh restarts the JVM after an exit only if this file does not exist.
+        File noRestart = new File(new File(configFile).getAbsoluteFile().getParentFile(), "ZebraGate.noRestart");
+        try
+        {
+            if (config.autoRestart || !config.simTags.isEmpty())
+            {
+                noRestart.delete();
+            }
+            else
+            {
+                new FileOutputStream(noRestart).close();
+            }
+        }
+        catch (IOException e)
+        {
+            app.printMessage("WARNING: could not write " + noRestart + ": " + e);
+        }
 
         app.startHeartbeatWatchdog();
 

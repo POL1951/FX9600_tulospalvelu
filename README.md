@@ -35,8 +35,8 @@ kuin FX9500:n kanssa.
 
 ## Lataus
 
-Uusin versio (3.0.16) kansiossa [`dist/`](dist/):
-- [ZebraGate_3.0.16.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.16.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
+Uusin versio (3.0.17) kansiossa [`dist/`](dist/):
+- [ZebraGate_3.0.17.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.17.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
 - [ZebraGate.jar](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate.jar): pelkkä ohjelma (esim. simulaatioon PC:llä tai käsin vaihtoon `/apps/ZebraGate.jar`)
 
 ## Asennus lukijaan
@@ -84,8 +84,9 @@ voimaan heti.
 | `antenna.power.dbm` | – | Kaikkien antennien teho dBm:inä (jos antennikohtaista ei ole) |
 | `setup.tag_volume` | – | Arvioitu tunnistemäärä kentässä (`1`, `1_4`, `4_8` … `1024_2048`) |
 | `reader.session` | – | Gen2-sessio 0–3. 1 tai 2 vähentää saman tunnisteen toistolukuja |
-| `reader.noReadProbeSec` | 60 | Jos lukuja ei tule näin moneen sekuntiin, tarkistetaan luentaa keskeyttämättä, että lukija vastaa ja radio on päällä. Vain jos tarkistus epäonnistuu, yhteys avataan uudelleen (0 = pois) |
-| `reader.noReadReconnectSec` | 0 | Vanha tapa (3.0.9–3.0.15): yhteys avataan uudelleen aina, kun lukuja ei tule näin moneen sekuntiin, myös tyhjällä kentällä. 0 = pois |
+| `reader.autoRestart` | false | false = ei automaattisia uudelleenkäynnistyksiä (ks. "Jos yhteys lukijaan katkeaa"). true = vanha tapa: yhteys ja ohjelma käynnistetään uudelleen itsestään |
+| `reader.noReadProbeSec` | 60 | Jos lukuja ei tule näin moneen sekuntiin, tarkistetaan luentaa keskeyttämättä, että lukija vastaa ja radio on päällä. Epäonnistunut tarkistus = yhteys katkennut (0 = pois) |
+| `reader.noReadReconnectSec` | 0 | Vain kun autoRestart=true: yhteys avataan uudelleen aina, kun lukuja ei tule näin moneen sekuntiin, myös tyhjällä kentällä (3.0.9–3.0.15). 0 = pois |
 | `time.zone` | Europe/Helsinki | Aikavyöhyke, kunnes tulospalvelu lähettää `info.time=` |
 | `time.source` | auto | `auto` = lukijan aikaleima, `host` = käsittelyhetki |
 | `led.onRead` | false | Sovellus-LED palaa vihreänä, kun lukuja tulee. Vaatii `reader.admin.user` ja `reader.admin.password` (vain lukijan omaan tiedostoon, ei GitHubiin) |
@@ -107,6 +108,29 @@ tag.resend.minSec=30
   näyttää luennat reaaliajassa. Pidä sivu auki vain säätäessä, koska se kyselee lukijaa 2 sekunnin välein.
 - Pidä lukijan oma web-käyttöliittymä suljettuna kilpailun aikana. Se kuormittaa lukijan prosessoria
   ja muistia.
+
+## Jos yhteys lukijaan katkeaa
+
+ZebraGate ei käynnistä mitään uudelleen itsestään (oletus `reader.autoRestart=false`). Luenta on päällä
+koko ajan, kun yhteys on auki, myös silloin kun kentässä ei ole tunnisteita.
+
+Jos yhteys lukijaan katkeaa tai luenta pysähtyy:
+- ZebraGate sulkee tulospalvelun yhteydet ja hylkää uudet, joten **tulospalvelu ilmoittaa yhteyden
+  katkenneen** eikä yhteyden avaaminen onnistu ("Sirit-yhteyden avaaminen ei onnistu").
+- Lukijan sovellus-LED palaa **punaisena**, jos LED on otettu käyttöön (`led.onRead` ja admin-salasana).
+- Lokiin tulee rivi `READER CONNECTION LOST: <syy>`.
+
+Luenta käynnistetään uudelleen avaamalla yhteys tulospalvelussa: ensimmäinen avausyritys saa ZebraGaten
+yrittämään lukijaa kerran (tämä yritys itse hylätään), ja seuraava avaus onnistuu, jos lukija on taas
+kunnossa. Jos ei onnistu, käynnistä lukija uudelleen.
+
+Jos ZebraGate itse kaatuu tai sen vahtikoira pysäyttää sen, sitä ei käynnistetä uudelleen: tulospalvelu
+ei saa yhteyttä lainkaan. Käynnistä sovellus lukijan web-sivulta tai käynnistä lukija uudelleen.
+
+Asetussivulta tehty asetusmuutos yhdistää lukijaan uudelleen heti (1–2 s katko), koska asetukset otetaan
+käyttöön yhdistettäessä. Se on operaattorin oma toimenpide, ei automaattinen. Ohjelman käynnistyessä
+ZebraGate yrittää yhdistää lukijaan, kunnes se onnistuu (lukija voi vielä olla käynnistymässä); sillä
+välin tulospalvelun yhteydet hylätään.
 
 ## Lokit ja vianetsintä
 
