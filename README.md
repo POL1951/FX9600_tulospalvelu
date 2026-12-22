@@ -35,8 +35,8 @@ kuin FX9500:n kanssa.
 
 ## Lataus
 
-Uusin versio (3.0.15) kansiossa [`dist/`](dist/):
-- [ZebraGate_3.0.15.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.15.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
+Uusin versio (3.0.16) kansiossa [`dist/`](dist/):
+- [ZebraGate_3.0.16.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.16.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
 - [ZebraGate.jar](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate.jar): pelkkä ohjelma (esim. simulaatioon PC:llä tai käsin vaihtoon `/apps/ZebraGate.jar`)
 
 ## Asennus lukijaan
@@ -84,7 +84,8 @@ voimaan heti.
 | `antenna.power.dbm` | – | Kaikkien antennien teho dBm:inä (jos antennikohtaista ei ole) |
 | `setup.tag_volume` | – | Arvioitu tunnistemäärä kentässä (`1`, `1_4`, `4_8` … `1024_2048`) |
 | `reader.session` | – | Gen2-sessio 0–3. 1 tai 2 vähentää saman tunnisteen toistolukuja |
-| `reader.noReadReconnectSec` | 60 | Jos lukuja ei tule näin moneen sekuntiin, yhteys lukijaan avataan uudelleen (0 = pois) |
+| `reader.noReadProbeSec` | 60 | Jos lukuja ei tule näin moneen sekuntiin, tarkistetaan luentaa keskeyttämättä, että lukija vastaa ja radio on päällä. Vain jos tarkistus epäonnistuu, yhteys avataan uudelleen (0 = pois) |
+| `reader.noReadReconnectSec` | 0 | Vanha tapa (3.0.9–3.0.15): yhteys avataan uudelleen aina, kun lukuja ei tule näin moneen sekuntiin, myös tyhjällä kentällä. 0 = pois |
 | `time.zone` | Europe/Helsinki | Aikavyöhyke, kunnes tulospalvelu lähettää `info.time=` |
 | `time.source` | auto | `auto` = lukijan aikaleima, `host` = käsittelyhetki |
 | `led.onRead` | false | Sovellus-LED palaa vihreänä, kun lukuja tulee. Vaatii `reader.admin.user` ja `reader.admin.password` (vain lukijan omaan tiedostoon, ei GitHubiin) |

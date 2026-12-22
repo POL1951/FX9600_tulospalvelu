@@ -45,9 +45,15 @@ final class Config
     public int session = -1;
 
     // Reconnect if the reader has given no reads for this many seconds although inventory is running
-    // (seen on the FX9600 2026-12-20: reads stopped for good, connection and inventory looked fine).
-    // With no tags in the field this only reconnects now and then. 0 = off.
-    public int noReadReconnectSec = 60;
+    // (seen on the FX9600 2026-12-20 with 3.0.8: reads stopped for good while the FX9600 was starved).
+    // 0 = off (default since 3.0.16): with an empty field it restarted inventory every minute, and the
+    // results software expects the reader to read continuously while connected.
+    public int noReadReconnectSec = 0;
+
+    // Without reads for this many seconds, check WITHOUT stopping inventory that the reader still answers
+    // (one LLRP query, getRadioPowerState) and that inventory is running; repeated at the same interval.
+    // Reconnect only if the query fails or the radio is off. 0 = off.
+    public int noReadProbeSec = 60;
 
     // Light the reader's application (user) LED green while tags are being read. Needs the reader's
     // admin login (reader management); the password is kept only in the config file on the reader.
@@ -139,6 +145,7 @@ final class Config
         this.readBatch = Math.max(10, integer(p, "reader.batch", this.readBatch));
         this.session = integer(p, "reader.session", -1);
         this.noReadReconnectSec = Math.max(0, integer(p, "reader.noReadReconnectSec", this.noReadReconnectSec));
+        this.noReadProbeSec = Math.max(0, integer(p, "reader.noReadProbeSec", this.noReadProbeSec));
         this.ledOnRead = Boolean.parseBoolean(str(p, "led.onRead", "false"));
         this.rmUser = str(p, "reader.admin.user", this.rmUser);
         this.rmPassword = str(p, "reader.admin.password", "");
@@ -219,7 +226,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.15";
+    static final String VERSION = "3.0.16";
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -1116,6 +1123,7 @@ public class ZebraGate
             long hostMs = System.currentTimeMillis();
             this.maxBatch = Math.max(this.maxBatch, newTags.length);
             this.lastReaderReadMs = hostMs;
+            this.noReadProbes = 0;
 
             int n = newTags.length;
             String[] ids = new String[n];
@@ -1543,6 +1551,7 @@ public class ZebraGate
     private volatile boolean readerSettingsChanged = false;
     // FX9600 clock of the latest batch of reads (main thread); reset at every connect.
     private long lastReaderReadMs = System.currentTimeMillis();
+    private volatile int noReadProbes = 0;
     // FX9600 clock of the latest accepted read, for the LED thread.
     private volatile long lastTagReadMs = 0;
 
@@ -2634,6 +2643,41 @@ public class ZebraGate
     }
 
     /** Returns a reason string if the reader connection needs to be re-established, otherwise null. */
+    /**
+     * No reads for a while: an empty field or a stalled reader. Check without stopping inventory that the
+     * reader answers an LLRP query and that its radio is on. Returns a reconnect reason, or null if fine.
+     */
+    private String probeReader(RFIDReader r)
+    {
+        long t0 = System.currentTimeMillis();
+        try
+        {
+            RADIO_POWER_STATE st = r.Config.getRadioPowerState();
+            long ms = System.currentTimeMillis() - t0;
+            this.noReadProbes++;
+            if (st == RADIO_POWER_STATE.OFF)
+            {
+                return "no reads and the reader's radio is off";
+            }
+            if (this.noReadProbes == 1 || this.noReadProbes % 10 == 0)
+            {
+                printMessage("No reads for " + ((System.currentTimeMillis() - this.lastReaderReadMs) / 1000)
+                    + " s; reader answers (" + ms + " ms), radio " + st + ", inventory "
+                    + (this.isInventoryRunning ? "running" : "stopped") + " - not restarting (probe "
+                    + this.noReadProbes + ")");
+            }
+            return null;
+        }
+        catch (OperationFailureException e)
+        {
+            return "no reads and reader query failed: " + e.getStatusDescription() + " " + e.getVendorMessage();
+        }
+        catch (Throwable t)
+        {
+            return "no reads and reader query failed: " + t;
+        }
+    }
+
     private String checkReader(RFIDReader r)
     {
         if (this.reconnectRequested)
@@ -2763,6 +2807,7 @@ public class ZebraGate
                 backoffMs = RECONNECT_MIN_MS;
 
                 long lastWatchdogMs = System.currentTimeMillis();
+                long lastProbeMs = System.currentTimeMillis();
 
                 while (running)
                 {
@@ -2777,6 +2822,21 @@ public class ZebraGate
                     {
                         this.reconnectReason = "no reads for " + config.noReadReconnectSec + " s (reader.noReadReconnectSec)";
                         this.reconnectRequested = true;
+                    }
+                    if (config.noReadProbeSec > 0 && !this.reconnectRequested)
+                    {
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs - this.lastReaderReadMs >= config.noReadProbeSec * 1000L
+                            && nowMs - lastProbeMs >= config.noReadProbeSec * 1000L)
+                        {
+                            lastProbeMs = nowMs;
+                            String problem = probeReader(r);
+                            if (problem != null)
+                            {
+                                this.reconnectReason = problem;
+                                this.reconnectRequested = true;
+                            }
+                        }
                     }
                     if (this.readerSettingsChanged)
                     {

@@ -84,6 +84,11 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
 - FOUND (3.0.13 log): failing attempts got ids >= 100 (112, 154, 325, 996...), the one with id 93 worked.
   The results software cannot handle 3-digit connection ids. 3.0.14: ids 1..99, skipping ids of live event
   connections. Do not change this. Id 4 failed too: 3.0.15 uses 10..99 (always two digits).
+- 3.0.16: reader syslog showed inventory stopped/started every ~61 s with an empty field (noReadReconnectSec
+  60). Pentti: reading must stay on continuously while connected. `reader.noReadReconnectSec` now defaults to 0;
+  `reader.noReadProbeSec` (60) instead checks without stopping inventory (getRadioPowerState over LLRP) and
+  reconnects only if that fails or the radio is off. A reader that answers but silently reads nothing cannot
+  be told apart from an empty field.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -100,7 +105,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.15.txt` (folder `package_input_3.0.15`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.16.txt` (folder `package_input_3.0.16`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
