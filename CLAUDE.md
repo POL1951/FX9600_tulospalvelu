@@ -116,8 +116,8 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
 - 3.0.19 on the reader: with the cable out LLRP to host.ip=192.168.0.88 (the reader's LAN address) died
   (CONNECTION_LOST), so reading stopped (state LOST) and there was nothing to keep. 3.0.20: host.ip=127.0.0.1 by default
   (Zebra's RFIDSample4App does the same), warning for a LAN address. The first operator retry got "Connection
-  Already exists" (the reader still held the dead connection): such an attempt is now repeated for about 10 s. Not yet
-  tested on the reader.
+  Already exists" (the reader still held the dead connection): such an attempt is now repeated for about 10 s. Pentti
+  ran the cable-out test with 3.0.20 on the reader 2026-12-22: works.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
