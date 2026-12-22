@@ -96,6 +96,13 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   led.onRead. A new 50008 connection while LOST is refused but makes the main loop try the reader once.
   Settings-page changes still reconnect (operator action). At start it retries until the first connect.
   ZebraGate.noRestart file (written at start when autoRestart=false) stops start_ZebraGate.sh restarting the JVM.
+- 3.0.18: GPI 1 permits reading, GPO 1 pulses for a new tag (Pentti's request 2026-12-22). `gpi.read.port/state`
+  (default 1/high; an FX9600 input is pulled up, so an unwired input reads high = reading), `gpo.tag.port/pulseMs/state`
+  (1/1000/high). Input not permitting = `readingPaused`: inventory stopped on purpose, connections stay open, never
+  LOST; STATUS `inventory=paused(GPI 1)`. GPI event wakes the main loop, state polled every 2 s, 50 ms debounce; an
+  unreadable GPI at connect = reading permitted, later = last state kept. Pulse: tag not in presentTags (and
+  tag.resend.minSec, own map); a new tag extends a running pulse. All GPIO SDK calls on the main thread. Pentti
+  ran it on the reader 2026-12-22: GPI 1 read at start, GPO 1 lamp works (connector pins: README).
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -112,7 +119,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.17.txt` (folder `package_input_3.0.17`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.18.txt` (folder `package_input_3.0.18`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
