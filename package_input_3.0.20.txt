@@ -1,0 +1,6 @@
+ZebraGate
+mikkow
+3.0.20
+FX9500 emulation for results service
+C:\FX9600_result\package_input_3.0.20
+n

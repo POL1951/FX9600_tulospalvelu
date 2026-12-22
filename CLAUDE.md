@@ -103,6 +103,21 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   unreadable GPI at connect = reading permitted, later = last state kept. Pulse: tag not in presentTags (and
   tag.resend.minSec, own map); a new tag extends a running pulse. All GPIO SDK calls on the main thread. Pentti
   ran it on the reader 2026-12-22: GPI 1 read at start, GPO 1 lamp works (connector pins: README).
+- 3.0.19: departs survive a LAN break (Pentti's test 2026-12-22: short break recovered, a longer one needed a
+  restart of the results software and lost the tags). Results client = event connection with depart but not arrive (the
+  settings page registers both). Every depart has a running number; a connection keeps its departs until the
+  PC's TCP has acknowledged them (tx_queue in /proc/net/tcp*). Nothing is written while the interface has no
+  carrier (so the TCP connection stays idle and survives) or after 3 s without an acknowledgement. A connection
+  lost in a break leaves `KeptEvents`, which the next results connection from the same IP gets (one each, only departs
+  older than its registration), 2 s after registering because info.time= comes first. A normal close (reset, nothing
+  waiting) keeps nothing. `event.keep.maxMin` 120, `event.keep.maxEvents` 20000, memory only. ZebraGate cannot
+  connect to the PC: if the connection is gone, the results software must reopen it. Tested with sim.tags and iptables
+  only.
+- 3.0.19 on the reader: with the cable out LLRP to host.ip=192.168.0.88 (the reader's LAN address) died
+  (CONNECTION_LOST), so reading stopped (state LOST) and there was nothing to keep. 3.0.20: host.ip=127.0.0.1 by default
+  (Zebra's RFIDSample4App does the same), warning for a LAN address. The first operator retry got "Connection
+  Already exists" (the reader still held the dead connection): such an attempt is now repeated for about 10 s. Pentti
+  ran the cable-out test with 3.0.20 on the reader 2026-12-22: works.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -119,7 +134,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.18.txt` (folder `package_input_3.0.18`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.20.txt` (folder `package_input_3.0.20`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture

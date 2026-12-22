@@ -94,6 +94,11 @@ final class Config
     // Largest number of tags kept in the tag database between two tag.db.get_and_purge() calls.
     public int tagDbMaxTags = 20000;
 
+    // Departs that a results software did not get because of a network break are kept this long (from the
+    // tag's last read) and sent when the connection works again. 0 = not kept (3.0.18 and earlier).
+    public int keepMaxMin = 120;
+    public int keepMaxEvents = 20000;
+
     // Time zone of the timestamps until the client sends info.time. Empty = system default.
     public String timeZone = "";
 
@@ -182,6 +187,8 @@ final class Config
         this.departTimeoutMs = Math.max(100, integer(p, "tag.depart.timeoutMs", (int) this.departTimeoutMs));
         this.resendMinSec = Math.max(0, integer(p, "tag.resend.minSec", 0));
         this.tagDbMaxTags = Math.max(100, integer(p, "tag.db.maxTags", this.tagDbMaxTags));
+        this.keepMaxMin = Math.max(0, integer(p, "event.keep.maxMin", this.keepMaxMin));
+        this.keepMaxEvents = Math.max(100, integer(p, "event.keep.maxEvents", this.keepMaxEvents));
         this.timeZone = str(p, "time.zone", "");
         this.reportEveryTag = Boolean.parseBoolean(str(p, "inventory.reportEveryTag", "false"));
         this.timeSource = str(p, "time.source", "auto").toLowerCase(Locale.ROOT);
@@ -275,7 +282,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.18";
+    static final String VERSION = "3.0.20";
 
     // GPI: polled this often besides the GPI events; a new state must hold this long before it is used.
     private static final long GPI_POLL_MS = 2000;
@@ -1113,13 +1120,13 @@ public class ZebraGate
             {
                 it.remove();
                 statDeparts.incrementAndGet();
-                if (anyWants(EV_DEPART) && (t.reported || resendAllowed(this.lastEventMs, t.tagId, hostNowMs)))
+                if (departWanted() && (t.reported || resendAllowed(this.lastEventMs, t.tagId, hostNowMs)))
                 {
                     if (t.reported && config.resendMinSec > 0)
                     {
                         this.lastEventMs.put(t.tagId, hostNowMs);   // the window runs from the latest report
                     }
-                    EventsPrint(EV_DEPART, tagMessage("event.tag.depart", t, false));
+                    sendDepart(t);
                 }
             }
         }
@@ -1343,6 +1350,275 @@ public class ZebraGate
         return kind == EV_ARRIVE ? sb.wantArrive : kind == EV_DEPART ? sb.wantDepart : sb.wantPing;
     }
 
+    // ------------------------------------------------------------------------------------------
+    // Departs over a network break
+    // ------------------------------------------------------------------------------------------
+    //
+    // A results software (an event connection with event.tag.depart but not event.tag.arrive) must get every
+    // depart exactly once. Each depart has a running number. A connection keeps its departs until the PC has
+    // acknowledged them (TCP level: the kernel's send queue, /proc/net/tcp). If the connection ends because
+    // of a network break, the unacknowledged ones, and every depart after them, are kept in a KeptEvents and
+    // given to the next connection the results software opens from the same address. That connection gets
+    // only departs older than its own registration, so nothing is sent to it twice.
+    //
+    // The reader cannot open a connection to the PC: if the old connection is gone, the results software has
+    // to open a new one.
+    //
+    // Lock order: tagLock, keepLock, SocketBundle.outLock. writerLock is never taken inside outLock.
+
+    /** One message for an event connection: a depart (tag != null) or plain text (arrive, ping). */
+    static final class OutEvent
+    {
+        final long seq;
+        final TagState tag;      // no longer in presentTags, so it does not change
+        final String text;
+        final long createdMs;
+        long sentMs;             // 0 = not written to the socket
+        long endOffset;          // bytes written to the connection up to the end of this message
+
+        OutEvent(long seq, TagState tag, String text)
+        {
+            this.seq = seq;
+            this.tag = tag;
+            this.text = text;
+            this.createdMs = System.currentTimeMillis();
+        }
+    }
+
+    /** Departs waiting for a results software whose connection was lost. Guarded by keepLock. */
+    static final class KeptEvents
+    {
+        final String remoteaddr;
+        final ArrayDeque<OutEvent> events;
+        final long sinceMs = System.currentTimeMillis();
+        final long lastAckMs;    // the results software was certainly there then
+
+        KeptEvents(String remoteaddr, ArrayDeque<OutEvent> events, long lastAckMs)
+        {
+            this.lastAckMs = lastAckMs;
+            this.remoteaddr = remoteaddr;
+            this.events = events;
+        }
+    }
+
+    private final Object keepLock = new Object();
+    private final List<KeptEvents> kept = new ArrayList<>();   // guarded by keepLock
+    private long departSeq = 0;                                // guarded by keepLock
+    private volatile long keptDroppedLogMs = 0;
+    private final AtomicLong statKeptSent = new AtomicLong();
+
+    // The connection is considered broken when the PC has not acknowledged data for this long.
+    private static final long ACK_STALL_MS = 3000;
+    private static final long ACK_POLL_MS = 200;
+    // At most this many unacknowledged bytes, so that a write never blocks and little is in doubt.
+    private static final int MAX_UNACKED_BYTES = 8192;
+    // Kept departs are sent this long after registration: the results software sets the clock
+    // (info.time=) about 0.2 s after registering, and the timestamps are written with that clock.
+    private static final long KEPT_SEND_DELAY_MS = 2000;
+    private static final long KEPT_OFFER_DELAY_MS = 500;
+
+    /** True if a depart has a receiver: a registered connection or a results software being waited for. */
+    boolean departWanted()
+    {
+        synchronized (this.keepLock)
+        {
+            if (!this.kept.isEmpty())
+            {
+                return true;
+            }
+            for (SocketBundle sb : this.socketBundles.values())
+            {
+                if (sb.isEvent() && !sb.retired && sb.wantDepart)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Gives a depart to every connection that registered it and to every results software waited for. */
+    void sendDepart(TagState t)
+    {
+        List<SocketBundle> overflow = new ArrayList<>();
+        synchronized (this.keepLock)
+        {
+            OutEvent first = new OutEvent(++this.departSeq, t, null);
+            for (SocketBundle sb : this.socketBundles.values())
+            {
+                if (sb.isEvent() && !sb.retired && sb.wantDepart && !sb.enqueue(new OutEvent(first.seq, t, null)))
+                {
+                    overflow.add(sb);
+                }
+            }
+            for (KeptEvents k : this.kept)
+            {
+                k.events.add(new OutEvent(first.seq, t, null));
+                limitKept(k.events, k.remoteaddr);
+            }
+        }
+        for (SocketBundle sb : overflow)
+        {
+            sb.closeSlow();
+        }
+    }
+
+    /** Drops the oldest departs over the limits. Caller holds keepLock, or outLock of a connection's queue. */
+    private void limitKept(ArrayDeque<OutEvent> q, String addr)
+    {
+        int dropped = 0;
+        long oldest = System.currentTimeMillis() - config.keepMaxMin * 60000L;
+        while (!q.isEmpty() && (q.size() > config.keepMaxEvents || q.peek().createdMs < oldest))
+        {
+            q.poll();
+            dropped++;
+        }
+        long now = System.currentTimeMillis();
+        if (dropped > 0 && now - this.keptDroppedLogMs > STATUS_INTERVAL_MS)
+        {
+            this.keptDroppedLogMs = now;
+            printMessage("WARNING: departs kept for " + addr + " dropped (older than event.keep.maxMin="
+                + config.keepMaxMin + " or over event.keep.maxEvents=" + config.keepMaxEvents + "; logged once a minute)");
+        }
+    }
+
+    /** reader.register_event(id, event.tag.depart) and unregister. */
+    void setWantDepart(SocketBundle sb, boolean on)
+    {
+        synchronized (this.keepLock)
+        {
+            if (on && !sb.wantDepart)
+            {
+                sb.departFromSeq = this.departSeq + 1;
+                sb.departRegisteredMs = System.currentTimeMillis();
+                for (KeptEvents k : this.kept)
+                {
+                    if (k.remoteaddr.equals(sb.remoteaddr))
+                    {
+                        sb.holdForKept();   // the kept ones first
+                    }
+                }
+            }
+            sb.wantDepart = on;   // kept departs are offered in SocketCleanUp()
+        }
+    }
+
+    /**
+     * Gives kept departs to a results software connection opened after the break, one lost connection's
+     * departs to one new connection (several results softwares can run on one PC). Caller holds keepLock.
+     */
+    private void offerKept()
+    {
+        for (Iterator<KeptEvents> it = this.kept.iterator(); it.hasNext();)
+        {
+            KeptEvents k = it.next();
+            limitKept(k.events, k.remoteaddr);
+            if (k.events.isEmpty() && System.currentTimeMillis() - k.sinceMs > config.keepMaxMin * 60000L)
+            {
+                it.remove();
+                printMessage("No longer waiting for the results software of " + k.remoteaddr + " (event.keep.maxMin)");
+                continue;
+            }
+            for (SocketBundle sb : this.socketBundles.values())
+            {
+                // Opened after the lost connection last worked (the loss itself may be noticed much later).
+                // A connection older than that is another results software of the same PC. The delay
+                // lets the settings page register its arrive event, which tells it apart.
+                if (!sb.isResultsClient() || sb.retired || !sb.alive || sb.gotKept || !sb.remoteaddr.equals(k.remoteaddr)
+                    || sb.registeredMs() <= k.lastAckMs || System.currentTimeMillis() - sb.registeredMs() < KEPT_OFFER_DELAY_MS)
+                {
+                    continue;
+                }
+                it.remove();
+                ArrayDeque<OutEvent> old = new ArrayDeque<>();
+                for (OutEvent e : k.events)
+                {
+                    // The later ones it has got itself.
+                    if (e.seq < sb.departFromSeq)
+                    {
+                        old.add(new OutEvent(e.seq, e.tag, null));
+                    }
+                }
+                sb.addKept(old);
+                printMessage("Results software " + sb.name + " (id " + sb.id + ") is back: sending " + old.size()
+                    + " departs kept during the break");
+                break;
+            }
+        }
+    }
+
+    /** Kernel's unacknowledged byte count of a connection from /proc/net/tcp*, or -1 if not found. */
+    static long unackedBytes(Socket s)
+    {
+        byte[] ip = s.getInetAddress().getAddress();
+        String ports1 = String.format(":%04X", s.getLocalPort());
+        String ports2 = String.format(":%04X", s.getPort());
+        // The address is printed as a 32-bit word in the CPU's byte order.
+        String le = ip.length == 4 ? String.format("%02X%02X%02X%02X", ip[3], ip[2], ip[1], ip[0]) : "";
+        String be = ip.length == 4 ? String.format("%02X%02X%02X%02X", ip[0], ip[1], ip[2], ip[3]) : "";
+        for (String file : new String[] { "/proc/net/tcp6", "/proc/net/tcp" })
+        {
+            try (BufferedReader br = new BufferedReader(new FileReader(file)))
+            {
+                String l;
+                while ((l = br.readLine()) != null)
+                {
+                    // sl local_address rem_address st tx_queue:rx_queue ...
+                    if (l.indexOf(ports1) < 0 || l.indexOf(ports2) < 0)
+                    {
+                        continue;
+                    }
+                    String[] f = l.trim().split("\\s+");
+                    if (f.length > 4 && f[1].endsWith(ports1) && f[2].endsWith(ports2)
+                        && (f[2].endsWith(le + ports2) || f[2].endsWith(be + ports2))
+                        && !f[3].equals("06") && !f[3].equals("0A"))
+                    {
+                        return Long.parseLong(f[4].substring(0, f[4].indexOf(':')), 16);
+                    }
+                }
+            }
+            catch (IOException | RuntimeException e)
+            {
+                // not Linux, or no such file
+            }
+        }
+        return -1;
+    }
+
+    // Overridden only in tests.
+    private static final String SYS_NET = System.getProperty("zebragate.sysClassNet", "/sys/class/net");
+
+    /** Network interface of the connection's local address, or null. */
+    static String interfaceOf(Socket s)
+    {
+        try
+        {
+            NetworkInterface ni = NetworkInterface.getByInetAddress(s.getLocalAddress());
+            return ni == null ? null : ni.getName();
+        }
+        catch (Throwable t)
+        {
+            return null;
+        }
+    }
+
+    /** False if the network cable of the interface is out. True also when it cannot be told. */
+    static boolean linkUp(String ifName)
+    {
+        if (ifName == null)
+        {
+            return true;
+        }
+        try (FileInputStream in = new FileInputStream(SYS_NET + "/" + ifName + "/carrier"))
+        {
+            return in.read() != '0';
+        }
+        catch (IOException e)
+        {
+            return true;
+        }
+    }
+
     /** True if some live event connection has registered this event. */
     boolean anyWants(int kind)
     {
@@ -1384,6 +1660,13 @@ public class ZebraGate
             {
                 sb.close();
                 this.socketBundles.remove(entry.getKey(), sb);
+            }
+        }
+        synchronized (this.keepLock)
+        {
+            if (!this.kept.isEmpty())
+            {
+                offerKept();
             }
         }
     }
@@ -1537,7 +1820,7 @@ public class ZebraGate
                 }
                 else if ("depart".equals(ev))
                 {
-                    sb.wantDepart = on;
+                    setWantDepart(sb, on);
                 }
                 else
                 {
@@ -2186,7 +2469,9 @@ public class ZebraGate
             }
             catch (SocketException e)
             {
-                printMessage("socket reset by remote party");
+                // A keepalive or retransmission timeout is a network break, a reset is not.
+                this.bundle.noteError(e);
+                printMessage("connection ended: " + e.getMessage());
             }
             catch (Throwable e)
             {
@@ -2250,7 +2535,28 @@ public class ZebraGate
         public PrintWriter writer;
         public BufferedReader reader;
 
-        private final LinkedBlockingQueue<String> outgoing = new LinkedBlockingQueue<>(EVENT_QUEUE_CAPACITY);
+        // Messages of an event connection: waiting to be written, and written but not acknowledged.
+        private final Object outLock = new Object();
+        private ArrayDeque<OutEvent> outgoing = new ArrayDeque<>();        // guarded by outLock
+        private final ArrayDeque<OutEvent> unacked = new ArrayDeque<>();   // guarded by outLock
+        private long holdUntilMs = 0;               // guarded by outLock
+        private long lastAckMs = System.currentTimeMillis();   // guarded by outLock
+        private long writtenBytes = 0;              // guarded by writerLock
+        private final String ifName;                // network interface, null = not known
+        private boolean ackUnknown = false;         // sender thread only: no /proc/net/tcp (PC simulation)
+        private boolean ackSeen = false;            // sender thread only
+        private int ackFailures = 0;                // sender thread only
+        private long lastAckPollMs = 0;             // sender thread only
+        private boolean brokenLogged = false;       // sender thread only
+        private volatile boolean linkWasDown = false;   // cable out while departs were waiting
+        private volatile boolean timedOut = false;
+
+        // Guarded by keepLock (written), read also without it.
+        volatile boolean retired = false;           // closed, its departs have been handed over
+        volatile boolean gotKept = false;
+        volatile long departFromSeq = Long.MAX_VALUE;   // first depart this connection gets as its own
+        private volatile long departRegisteredMs = 0;
+
         private final Object writerLock = new Object();
         private volatile Thread senderThread = null;
         private volatile long sendStartedAtMs = 0;
@@ -2265,6 +2571,12 @@ public class ZebraGate
             this.localport = socket.getLocalPort();
             this.remoteport = socket.getPort();
             this.remoteaddr = socket.getInetAddress().getHostAddress();
+            this.ifName = isEvent() ? interfaceOf(socket) : null;
+            if (isEvent())
+            {
+                // Room for MAX_UNACKED_BYTES as small packets: a write must not block during a break.
+                this.socket.setSendBufferSize(65536);
+            }
             this.name = this.remoteaddr + ":" + this.remoteport;
             this.writer = new PrintWriter( socket.getOutputStream(), true);
             this.reader = new BufferedReader( new InputStreamReader( socket.getInputStream() ));
@@ -2280,13 +2592,275 @@ public class ZebraGate
             System.out.println(getTimeNowStr() + " " + this.localport + prefix + " '" + msg + "'");
         }
 
-        /** Queues an event message. Never blocks. */
+        /** A results software: gets departs but not arrives (the settings page registers both). */
+        public boolean isResultsClient()
+        {
+            return config.keepMaxMin > 0 && isEvent() && this.wantDepart && !this.wantArrive;
+        }
+
+        long registeredMs()
+        {
+            return this.departRegisteredMs;
+        }
+
+        int pending()
+        {
+            synchronized (this.outLock)
+            {
+                return this.outgoing.size() + this.unacked.size();
+            }
+        }
+
+        /** Queues a message. Never blocks. False = the queue is full and the client is to be closed. */
+        boolean enqueue(OutEvent e)
+        {
+            boolean keep = isResultsClient();
+            synchronized (this.outLock)
+            {
+                if (!keep && this.outgoing.size() >= EVENT_QUEUE_CAPACITY)
+                {
+                    return false;
+                }
+                this.outgoing.add(e);
+                if (keep)
+                {
+                    limitKept(this.outgoing, this.remoteaddr);
+                }
+                this.outLock.notifyAll();
+            }
+            return true;
+        }
+
+        void holdForKept()
+        {
+            synchronized (this.outLock)
+            {
+                this.holdUntilMs = this.departRegisteredMs + KEPT_SEND_DELAY_MS;
+            }
+        }
+
+        /** Departs of the results software's lost connection, to be sent before its new ones. */
+        void addKept(ArrayDeque<OutEvent> old)
+        {
+            synchronized (this.outLock)
+            {
+                this.gotKept = true;
+                statKeptSent.addAndGet(old.size());
+                old.addAll(this.outgoing);
+                this.outgoing = old;
+                this.holdUntilMs = this.departRegisteredMs + KEPT_SEND_DELAY_MS;
+                this.outLock.notifyAll();
+            }
+        }
+
+        void closeSlow()
+        {
+            this.Print(" -> " + this.remoteaddr + ":" + this.remoteport, "event queue full (" + EVENT_QUEUE_CAPACITY + "), closing slow client");
+            close();
+        }
+
+        /** Queues an event message (arrive, ping). Never blocks. */
         public void QueueForSend(String msg)
         {
-            if (this.alive && !this.outgoing.offer(msg))
+            if (this.alive && !enqueue(new OutEvent(0, null, msg)))
             {
-                this.Print(" -> " + this.remoteaddr + ":" + this.remoteport, "event queue full (" + EVENT_QUEUE_CAPACITY + "), closing slow client");
-                close();
+                closeSlow();
+            }
+        }
+
+        void noteError(IOException e)
+        {
+            String m = String.valueOf(e.getMessage()).toLowerCase(Locale.ROOT);
+            if (m.contains("timed out") || m.contains("no route") || m.contains("unreachable"))
+            {
+                this.timedOut = true;
+            }
+        }
+
+        /** Removes the messages the PC has acknowledged. Sender thread only. */
+        private void updateAcks()
+        {
+            long written;
+            synchronized (this.writerLock)
+            {
+                written = this.writtenBytes;
+            }
+            long queued = this.ackUnknown ? 0 : unackedBytes(this.socket);
+            if (queued < 0)
+            {
+                if (this.ackSeen || !this.alive || ++this.ackFailures < 5)
+                {
+                    return;   // the kernel has already dropped the connection
+                }
+                // Never found (not Linux): do not hold back anything because of it.
+                this.ackUnknown = true;
+                printMessage("WARNING: " + this.name + " not found in /proc/net/tcp: messages are considered delivered when written");
+                queued = 0;
+            }
+            else if (!this.ackUnknown)
+            {
+                this.ackSeen = true;
+            }
+            synchronized (this.outLock)
+            {
+                while (!this.unacked.isEmpty() && this.unacked.peek().endOffset <= written - queued)
+                {
+                    this.unacked.poll();
+                    this.lastAckMs = System.currentTimeMillis();
+                }
+                if (this.unacked.isEmpty() && this.outgoing.isEmpty())
+                {
+                    this.linkWasDown = false;
+                }
+            }
+        }
+
+        /** One round of the sender thread: waits for something to do, then writes at most a few kB. */
+        private void sendRound() throws IOException, InterruptedException
+        {
+            boolean waitingAck;
+            synchronized (this.outLock)
+            {
+                if (this.outgoing.isEmpty() && this.unacked.isEmpty())
+                {
+                    this.outLock.wait(1000);
+                }
+                if (this.outgoing.isEmpty() && this.unacked.isEmpty())
+                {
+                    return;
+                }
+                waitingAck = !this.unacked.isEmpty();
+            }
+            if (waitingAck && System.currentTimeMillis() - this.lastAckPollMs >= ACK_POLL_MS)
+            {
+                updateAcks();
+                this.lastAckPollMs = System.currentTimeMillis();
+            }
+            boolean up = linkUp(this.ifName);
+            List<OutEvent> batch = new ArrayList<>();
+            long now = System.currentTimeMillis();
+            long waitMs = 0;
+            boolean stalled;
+            int waiting;
+            synchronized (this.outLock)
+            {
+                OutEvent oldest = this.unacked.peek();
+                long unackedForMs = oldest == null ? 0 : now - oldest.sentMs;
+                stalled = unackedForMs > ACK_STALL_MS;
+                waiting = this.outgoing.size() + this.unacked.size();
+                if (!up && waiting > 0)
+                {
+                    this.linkWasDown = true;
+                }
+                if (this.outgoing.isEmpty() || !up || stalled || now < this.holdUntilMs
+                    || this.unacked.size() >= MAX_UNACKED_BYTES / 100)
+                {
+                    // Nothing may be written now. New messages do not need a wake-up then.
+                    waitMs = !up || stalled ? 250 : now < this.holdUntilMs ? Math.min(250, this.holdUntilMs - now)
+                        : ACK_POLL_MS;
+                }
+                else
+                {
+                    while (!this.outgoing.isEmpty() && this.unacked.size() + batch.size() < MAX_UNACKED_BYTES / 100)
+                    {
+                        OutEvent e = this.outgoing.poll();
+                        e.sentMs = now;
+                        e.endOffset = Long.MAX_VALUE;   // set when written
+                        batch.add(e);
+                    }
+                }
+                // In one step from one queue to the other: retire() must find every depart in either.
+                this.unacked.addAll(batch);
+                if (waitMs > 0)
+                {
+                    this.outLock.wait(waitMs);
+                }
+            }
+            if ((!up || stalled) != this.brokenLogged)
+            {
+                this.brokenLogged = !this.brokenLogged;
+                Print(" -> " + this.remoteaddr + ":" + this.remoteport, this.brokenLogged
+                    ? "network break (" + (up ? "PC does not acknowledge" : "no link on " + this.ifName + ", cable out") + "), "
+                        + "messages are kept until it is over"
+                    : "network works again, " + waiting + " messages waiting");
+            }
+            if (!batch.isEmpty())
+            {
+                writeBatch(batch);
+            }
+        }
+
+        private void writeBatch(List<OutEvent> batch) throws IOException
+        {
+            StringBuilder sb = new StringBuilder();
+            synchronized (this.writerLock)
+            {
+                synchronized (this.outLock)
+                {
+                    if (this.retired)
+                    {
+                        return;
+                    }
+                    for (OutEvent e : batch)
+                    {
+                        // The timestamp is written now: info.time may have come after the read.
+                        String msg = e.tag != null ? tagMessage("event.tag.depart", e.tag, false) : e.text;
+                        if (config.logEvents && !"ping".equals(msg))
+                        {
+                            this.Print(" -> " + this.remoteaddr + ":" + this.remoteport, msg);
+                        }
+                        sb.append(msg).append("\r\n\r\n");
+                        e.endOffset = this.writtenBytes + sb.length();   // ASCII
+                    }
+                }
+                writeNow(sb.toString());
+            }
+        }
+
+        /** Hands over the undelivered departs of a closed connection if it was lost in a network break. */
+        private void retire()
+        {
+            boolean up = linkUp(this.ifName);
+            synchronized (keepLock)
+            {
+                if (this.retired)
+                {
+                    return;
+                }
+                ArrayDeque<OutEvent> left = new ArrayDeque<>();
+                boolean broken;
+                long ackMs;
+                synchronized (this.outLock)
+                {
+                    this.retired = true;
+                    long now = System.currentTimeMillis();
+                    this.unacked.addAll(this.outgoing);
+                    this.outgoing = new ArrayDeque<>();
+                    boolean old = false;
+                    for (OutEvent e : this.unacked)
+                    {
+                        if (e.tag != null)
+                        {
+                            left.add(e);
+                            old |= e.seq < this.departFromSeq || now - e.createdMs > ACK_STALL_MS;
+                        }
+                    }
+                    // The results software closes its connection with a reset also when it is simply closed.
+                    // It was a break if departs had waited, or if the first depart after a quiet time got
+                    // no acknowledgement (the PC had dropped the connection during the break).
+                    broken = this.timedOut || !up || readerDown || (!left.isEmpty() && (old || this.linkWasDown
+                        || left.peek().createdMs - this.lastAckMs > ACK_STALL_MS));
+                    ackMs = this.lastAckMs;
+                    this.unacked.clear();
+                }
+                if (!isResultsClient() || !broken || !running)
+                {
+                    return;
+                }
+                kept.add(new KeptEvents(this.remoteaddr, left, ackMs));
+                printMessage("Results software " + this.name + " (id " + this.id + ") lost in a network break: "
+                    + left.size() + " undelivered departs and new ones are kept until it opens a new connection (max "
+                    + config.keepMaxMin + " min)");
             }
         }
 
@@ -2307,11 +2881,7 @@ public class ZebraGate
                     {
                         while (alive && running)
                         {
-                            String msg = outgoing.poll(1000, TimeUnit.MILLISECONDS);
-                            if (msg != null)
-                            {
-                                sendNow(msg);
-                            }
+                            sendRound();
                         }
                     }
                     catch (InterruptedException e)
@@ -2320,6 +2890,7 @@ public class ZebraGate
                     }
                     catch (IOException e)
                     {
+                        noteError(e);
                         Print(" -> " + remoteaddr + ":" + remoteport, "send failed: " + e.getMessage());
                     }
                     finally
@@ -2333,8 +2904,13 @@ public class ZebraGate
             t.start();
         }
 
-        /** Writes one message now. Used by the sender thread and for command replies. */
+        /** Writes one message now. Used for command replies and the connection id. */
         public void sendNow(String msg) throws IOException
+        {
+            writeNow(msg + "\r\n\r\n");
+        }
+
+        private void writeNow(String data) throws IOException
         {
             synchronized (this.writerLock)
             {
@@ -2346,12 +2922,8 @@ public class ZebraGate
                 this.sendStartedAtMs = System.currentTimeMillis();
                 try
                 {
-                    // Pings are counted in the status line instead of being logged one by one.
-                    if (isEvent() && config.logEvents && !"ping".equals(msg))
-                    {
-                        this.Print(" -> " + this.remoteaddr + ":" + this.remoteport, msg);
-                    }
-                    this.writer.print(msg + "\r\n\r\n");
+                    this.writtenBytes += data.length();
+                    this.writer.print(data);
                     this.writer.flush();
                     if (this.writer.checkError())
                     {
@@ -2387,6 +2959,10 @@ public class ZebraGate
             if (t != null && t != Thread.currentThread())
             {
                 t.interrupt();
+            }
+            if (isEvent())
+            {
+                retire();
             }
         }
 
@@ -3203,6 +3779,25 @@ public class ZebraGate
             }
         }
 
+        // Departs not yet acknowledged by an open results software, or kept for a lost one.
+        int undelivered = 0;
+        int waited;
+        synchronized (this.keepLock)
+        {
+            waited = this.kept.size();
+            for (KeptEvents k : this.kept)
+            {
+                undelivered += k.events.size();
+            }
+        }
+        for (SocketBundle sb : this.socketBundles.values())
+        {
+            if (sb.isEvent() && !sb.retired)
+            {
+                undelivered += sb.pending();
+            }
+        }
+
         long delay = this.maxDelayMs;
         int batch = this.maxBatch;
         printMessage("STATUS reader=" + this.readerState
@@ -3210,6 +3805,7 @@ public class ZebraGate
             + " gpoPulses=" + statPulses.get()
             + " eventClients=" + eventClients
             + " commandClients=" + commandClients
+            + " undelivered=" + undelivered + " waitedClients=" + waited + " keptSent=" + statKeptSent.get()
             + " reads=" + statReads.get()
             + " arrives=" + statArrives.get()
             + " departs=" + statDeparts.get()
@@ -3241,6 +3837,13 @@ public class ZebraGate
     {
         long backoffMs = RECONNECT_MIN_MS;
         long lastStatusMs = 0;
+        int staleConnectionTries = 0;
+
+        if (!config.hostIp.startsWith("127.") && !config.hostIp.equalsIgnoreCase("localhost"))
+        {
+            printMessage("WARNING: host.ip=" + config.hostIp + " is a LAN address: reading stops when the reader's network"
+                + " cable is out. On the reader use host.ip=127.0.0.1");
+        }
 
         while (running)
         {
@@ -3358,6 +3961,25 @@ public class ZebraGate
             this.readingPaused = false;
             boolean byOperator = this.settingsReconnect && this.lastProblem.equals("reader settings changed by a client");
             this.settingsReconnect = false;
+            if (!config.autoRestart && this.everConnected && r == null && running
+                && this.lastProblem.toLowerCase(Locale.ROOT).contains("already exists") && staleConnectionTries < 10)
+            {
+                // The operator asked for this attempt, but the reader has not yet noticed that the old LLRP
+                // connection is dead (seen 2026-12-22 after a cable break). Finish the attempt: try for about 10 s.
+                staleConnectionTries++;
+                printMessage("The reader still holds the old connection, trying again in 1 s (" + staleConnectionTries + "/10)");
+                heartbeat("stale connection");
+                try
+                {
+                    Thread.sleep(1000);
+                }
+                catch (InterruptedException e)
+                {
+                    // try at once
+                }
+                continue;
+            }
+            staleConnectionTries = 0;
             if (!config.autoRestart && this.everConnected && !byOperator && running)
             {
                 // No automatic restart: stay disconnected until the operator opens the connection again.
@@ -3424,6 +4046,7 @@ public class ZebraGate
         long lastStatusMs = 0;
 
         this.readerState = "CONNECTED";
+        this.readerDown = false;
         this.isInventoryRunning = true;
         printMessage("SIMULATION: no reader, " + ids.length + " simulated tags; GPI and GPO not used");
 

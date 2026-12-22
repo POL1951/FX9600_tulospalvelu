@@ -35,8 +35,8 @@ kuin FX9500:n kanssa.
 
 ## Lataus
 
-Uusin versio (3.0.18) kansiossa [`dist/`](dist/):
-- [ZebraGate_3.0.18.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.18.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
+Uusin versio (3.0.20) kansiossa [`dist/`](dist/):
+- [ZebraGate_3.0.20.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.20.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
 - [ZebraGate.jar](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate.jar): pelkkä ohjelma (esim. simulaatioon PC:llä tai käsin vaihtoon `/apps/ZebraGate.jar`)
 
 ## Asennus lukijaan
@@ -76,7 +76,7 @@ voimaan heti.
 
 | Asetus | Oletus | Selitys |
 |---|---|---|
-| `host.ip` | 192.168.0.88 | Lukijan oma IP-osoite |
+| `host.ip` | 127.0.0.1 | Lukijan sisäinen osoite. Älä käytä lukijan LAN-osoitetta: luenta pysähtyisi, kun verkkokaapeli irtoaa |
 | `tag.depart.timeoutMs` | 2000 | Depart, kun tunnistetta ei ole luettu näin moneen ms:iin |
 | `tag.resend.minSec` | 0 | Sama tunniste ilmoitetaan uudelleen vasta näin monen sekunnin päästä (0 = joka ohitus) |
 | `antennas.mux_sequence` | (kaikki) | Käytettävät antennit, esim. `1 2` |
@@ -87,6 +87,8 @@ voimaan heti.
 | `reader.autoRestart` | false | false = ei automaattisia uudelleenkäynnistyksiä (ks. "Jos yhteys lukijaan katkeaa"). true = vanha tapa: yhteys ja ohjelma käynnistetään uudelleen itsestään |
 | `reader.noReadProbeSec` | 60 | Jos lukuja ei tule näin moneen sekuntiin, tarkistetaan luentaa keskeyttämättä, että lukija vastaa ja radio on päällä. Epäonnistunut tarkistus = yhteys katkennut (0 = pois) |
 | `reader.noReadReconnectSec` | 0 | Vain kun autoRestart=true: yhteys avataan uudelleen aina, kun lukuja ei tule näin moneen sekuntiin, myös tyhjällä kentällä (3.0.9–3.0.15). 0 = pois |
+| `event.keep.maxMin` | 120 | Verkkokatkon aikana syntyneet depart-tapahtumat säilytetään näin monta minuuttia (0 = ei säilytetä) |
+| `event.keep.maxEvents` | 20000 | Säilytettävien tapahtumien enimmäismäärä yhteyttä kohden. Sen yli vanhimmat pudotetaan |
 | `time.zone` | Europe/Helsinki | Aikavyöhyke, kunnes tulospalvelu lähettää `info.time=` |
 | `time.source` | auto | `auto` = lukijan aikaleima, `host` = käsittelyhetki |
 | `gpi.read.port` | 1 | Tulo (GPI), joka sallii lukemisen. 0 = ei käytössä, luetaan aina |
@@ -166,6 +168,27 @@ Asetussivulta tehty asetusmuutos yhdistää lukijaan uudelleen heti (1–2 s kat
 käyttöön yhdistettäessä. Se on operaattorin oma toimenpide, ei automaattinen. Ohjelman käynnistyessä
 ZebraGate yrittää yhdistää lukijaan, kunnes se onnistuu (lukija voi vielä olla käynnistymässä); sillä
 välin tulospalvelun yhteydet hylätään.
+
+## Jos verkko katkeaa lukijan ja PC:n väliltä (3.0.20)
+
+Luenta jatkuu, kun `host.ip=127.0.0.1` (oletus 3.0.20:stä alkaen; tarkista, ettei `/apps/ZebraGate.settings` aseta muuta), ja tulospalvelulle menevät depart-tapahtumat säilytetään lukijan muistissa, kunnes PC on
+kuitannut ne vastaanotetuiksi. Tapahtumissa on alkuperäinen lukuaika.
+
+- **Yhteys säilyy katkon yli:** odottavat tapahtumat lähtevät samaan yhteyteen, eikä tulospalvelua tarvitse
+  käynnistää uudelleen. Jos kaapeli oli irti lukijan päästä, lähetys alkaa heti. Jos katko oli muualla,
+  voi kestää jopa pari minuuttia, ennen kuin lukijan TCP-yhteys yrittää uudelleen.
+- **Yhteys ei säily** (esim. noin 15 min katko muualla kuin lukijan kaapelissa, tai PC on pudottanut yhteyden):
+  ZebraGate ei voi avata yhteyttä PC:lle, vaan tulospalvelun on avattava se uudelleen. Säilytetyt tapahtumat
+  lähtevät noin 2 s uuden yhteyden avaamisen jälkeen, ennen uusia tapahtumia.
+- Säilytetyt tapahtumat saa vain samasta IP-osoitteesta tuleva tulospalvelu, ei Lukijan asetukset -sivu.
+- Sama tapahtuma lähetetään uudelleen vain, jos PC:n kuittaus siitä puuttuu. Kaksoiskappale on mahdollinen vain,
+  jos PC sai tapahtuman juuri katkoshetkellä mutta kuittaus ei ehtinyt lukijalle ja yhteys avattiin uudelleen.
+- Kun tulospalvelu suljetaan normaalisti verkon toimiessa, sulkemisen jälkeen luettuja tunnisteita ei säilytetä.
+- Muisti tyhjenee, jos ZebraGate tai lukija käynnistetään uudelleen.
+
+Lokista: `grep -E "network|kept" /apps/ZebraGate.log | tail`. STATUS-rivillä `undelivered` on odottavien
+tapahtumien määrä, `waitedClients` odotettujen tulospalveluyhteyksien määrä ja `keptSent` uudelle yhteydelle
+annettujen säilytettyjen tapahtumien määrä.
 
 ## Lokit ja vianetsintä
 
