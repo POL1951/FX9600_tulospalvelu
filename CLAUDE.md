@@ -103,6 +103,16 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   unreadable GPI at connect = reading permitted, later = last state kept. Pulse: tag not in presentTags (and
   tag.resend.minSec, own map); a new tag extends a running pulse. All GPIO SDK calls on the main thread. Pentti
   ran it on the reader 2026-12-22: GPI 1 read at start, GPO 1 lamp works (connector pins: README).
+- 3.0.19: departs survive a LAN break (Pentti's test 2026-12-22: short break recovered, a longer one needed a
+  restart of the results software and lost the tags). Results client = event connection with depart but not arrive (the
+  settings page registers both). Every depart has a running number; a connection keeps its departs until the
+  PC's TCP has acknowledged them (tx_queue in /proc/net/tcp*). Nothing is written while the interface has no
+  carrier (so the TCP connection stays idle and survives) or after 3 s without an acknowledgement. A connection
+  lost in a break leaves `KeptEvents`, which the next results connection from the same IP gets (one each, only departs
+  older than its registration), 2 s after registering because info.time= comes first. A normal close (reset, nothing
+  waiting) keeps nothing. `event.keep.maxMin` 120, `event.keep.maxEvents` 20000, memory only. ZebraGate cannot
+  connect to the PC: if the connection is gone, the results software must reopen it. Tested with sim.tags and iptables
+  only, NOT on the reader. Open: does LLRP to host.ip survive when the reader's own cable is out?
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -119,7 +129,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.18.txt` (folder `package_input_3.0.18`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.19.txt` (folder `package_input_3.0.19`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
