@@ -35,8 +35,8 @@ kuin FX9500:n kanssa.
 
 ## Lataus
 
-Uusin versio (3.0.17) kansiossa [`dist/`](dist/):
-- [ZebraGate_3.0.17.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.17.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
+Uusin versio (3.0.18) kansiossa [`dist/`](dist/):
+- [ZebraGate_3.0.18.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.18.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
 - [ZebraGate.jar](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate.jar): pelkkä ohjelma (esim. simulaatioon PC:llä tai käsin vaihtoon `/apps/ZebraGate.jar`)
 
 ## Asennus lukijaan
@@ -89,6 +89,11 @@ voimaan heti.
 | `reader.noReadReconnectSec` | 0 | Vain kun autoRestart=true: yhteys avataan uudelleen aina, kun lukuja ei tule näin moneen sekuntiin, myös tyhjällä kentällä (3.0.9–3.0.15). 0 = pois |
 | `time.zone` | Europe/Helsinki | Aikavyöhyke, kunnes tulospalvelu lähettää `info.time=` |
 | `time.source` | auto | `auto` = lukijan aikaleima, `host` = käsittelyhetki |
+| `gpi.read.port` | 1 | Tulo (GPI), joka sallii lukemisen. 0 = ei käytössä, luetaan aina |
+| `gpi.read.state` | high | Tulon tila, jossa luetaan: `high` = tulo auki, `low` = tulo kytketty maahan |
+| `gpo.tag.port` | 1 | Lähtö (GPO), joka antaa pulssin uudesta tunnisteesta. 0 = ei käytössä |
+| `gpo.tag.pulseMs` | 1000 | Pulssin pituus millisekunteina (vähintään 50) |
+| `gpo.tag.state` | high | Lähdön tila pulssin aikana (`high` / `low`). Vaihda, jos rele toimii väärin päin |
 | `led.onRead` | false | Sovellus-LED palaa vihreänä, kun lukuja tulee. Vaatii `reader.admin.user` ja `reader.admin.password` (vain lukijan omaan tiedostoon, ei GitHubiin) |
 | `log.commands` / `log.events` | false | Kirjaa lokiin kaikki komennot / tapahtumat (vianetsintään) |
 | `tag.raw.prefix`, `tag.raw.length.min/max` | – | Valinnainen tunnistesuodatin |
@@ -109,10 +114,31 @@ tag.resend.minSec=30
 - Pidä lukijan oma web-käyttöliittymä suljettuna kilpailun aikana. Se kuormittaa lukijan prosessoria
   ja muistia.
 
+## GPI-lukulupa ja GPO-pulssi (3.0.18)
+
+**GPI 1 sallii lukemisen.** FX9600:n tulossa on sisäinen ylösveto: auki oleva tulo on `high`, GPIO-maahan
+kytketty `low`. Tuloon ei saa kytkeä +24 V:a.
+
+| `gpi.read.state` | Kosketin auki / ei kytkentää | Kosketin kiinni (maahan) |
+|---|---|---|
+| `high` (oletus) | luetaan | ei lueta |
+| `low` | ei lueta | luetaan |
+
+Kun lupaa ei ole, luenta on pysäytetty, mutta tulospalvelun yhteys pysyy auki. Kentässä olleista tunnisteista
+lähtee depart normaalisti. Kun lupa palaa, luenta jatkuu itsestään, ja kentässä yhä oleva tunniste on uusi.
+Jos tuloa ei voi lukea ohjelman käynnistyessä, lukeminen sallitaan ja lokiin tulee varoitus.
+
+**GPO 1 antaa pulssin, kun uusi tunniste tulee kenttään.** Paikallaan oleva tunniste ei anna uutta pulssia. Sama
+tunniste antaa uuden pulssin, kun se on ollut poissa vähintään `tag.depart.timeoutMs` ja edellisestä pulssista on
+kulunut `tag.resend.minSec`. Jos uusi tunniste tulee pulssin aikana, pulssi jatkuu: lähtö sammuu
+`gpo.tag.pulseMs` viimeisimmän uuden tunnisteen jälkeen.
+
+Tila näkyy lokissa: `grep GPI /apps/ZebraGate.log | tail`, ja STATUS-rivillä `inventory=paused(GPI 1)` ja `gpoPulses`.
+
 ## Jos yhteys lukijaan katkeaa
 
 ZebraGate ei käynnistä mitään uudelleen itsestään (oletus `reader.autoRestart=false`). Luenta on päällä
-koko ajan, kun yhteys on auki, myös silloin kun kentässä ei ole tunnisteita.
+koko ajan, kun yhteys on auki ja GPI sallii lukemisen, myös silloin kun kentässä ei ole tunnisteita.
 
 Jos yhteys lukijaan katkeaa tai luenta pysähtyy:
 - ZebraGate sulkee tulospalvelun yhteydet ja hylkää uudet, joten **tulospalvelu ilmoittaa yhteyden

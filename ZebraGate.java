@@ -73,6 +73,18 @@ final class Config
     public String rmUser = "admin";
     public String rmPassword = "";
 
+    // GPI that permits reading (0 = not used). Inventory runs only while the input is at gpiReadHigh.
+    // An FX9600 input is pulled up inside the reader: open = high, connected to ground = low. The default
+    // (high) therefore keeps a reader with nothing wired to the input reading.
+    public int gpiReadPort = 1;
+    public boolean gpiReadHigh = true;
+
+    // GPO that gives a pulse when a new tag comes into the field (0 = not used). gpoTagHigh is the state
+    // set for the pulse; the other state is the idle one.
+    public int gpoTagPort = 1;
+    public int gpoTagPulseMs = 1000;
+    public boolean gpoTagHigh = true;
+
     // Tags asked from the SDK per getReadTags call.
     public int readBatch = 500;
 
@@ -137,6 +149,25 @@ final class Config
         }
     }
 
+    /** high / low (also 1 / 0). */
+    static boolean high(Properties p, String key, boolean def)
+    {
+        String v = str(p, key, "").toLowerCase(Locale.ROOT);
+        if (v.equals("high") || v.equals("1"))
+        {
+            return true;
+        }
+        if (v.equals("low") || v.equals("0"))
+        {
+            return false;
+        }
+        if (!v.isEmpty())
+        {
+            System.out.println("WARNING: " + key + "='" + v + "' is not high or low. Using default value: " + (def ? "high" : "low"));
+        }
+        return def;
+    }
+
     void load(Properties p)
     {
         this.hostIp = str(p, "host.ip", this.hostIp);
@@ -159,6 +190,11 @@ final class Config
         this.noReadReconnectSec = Math.max(0, integer(p, "reader.noReadReconnectSec", this.noReadReconnectSec));
         this.noReadProbeSec = Math.max(0, integer(p, "reader.noReadProbeSec", this.noReadProbeSec));
         this.autoRestart = Boolean.parseBoolean(str(p, "reader.autoRestart", "false"));
+        this.gpiReadPort = Math.max(0, integer(p, "gpi.read.port", this.gpiReadPort));
+        this.gpiReadHigh = high(p, "gpi.read.state", this.gpiReadHigh);
+        this.gpoTagPort = Math.max(0, integer(p, "gpo.tag.port", this.gpoTagPort));
+        this.gpoTagPulseMs = Math.max(50, integer(p, "gpo.tag.pulseMs", this.gpoTagPulseMs));
+        this.gpoTagHigh = high(p, "gpo.tag.state", this.gpoTagHigh);
         this.ledOnRead = Boolean.parseBoolean(str(p, "led.onRead", "false"));
         this.rmUser = str(p, "reader.admin.user", this.rmUser);
         this.rmPassword = str(p, "reader.admin.password", "");
@@ -239,7 +275,11 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.17";
+    static final String VERSION = "3.0.18";
+
+    // GPI: polled this often besides the GPI events; a new state must hold this long before it is used.
+    private static final long GPI_POLL_MS = 2000;
+    private static final long GPI_DEBOUNCE_MS = 50;
 
     private static final int COMMAND_PORT = 50007;
     private static final int EVENT_PORT = 50008;
@@ -418,6 +458,7 @@ public class ZebraGate
     // tag.resend.minSec: when each tag was last reported (FX9600 clock), per channel. Guarded by tagLock.
     private final HashMap<String, Long> lastEventMs = new HashMap<>();
     private final HashMap<String, Long> lastDbMs = new HashMap<>();
+    private final HashMap<String, Long> lastPulseMs = new HashMap<>();
     private long lastResendPruneMs = 0;
     private boolean tagDbFullLogged = false;
     private final HashMap<String, Long> invalidTagLogged = new HashMap<>();
@@ -438,6 +479,20 @@ public class ZebraGate
     private long nsTimestamps = 0;
     private long nsHandle = 0;
     private int maxBatch = 0;
+
+    // GPI 1 / GPO 1. Every SDK call for them is made by the main thread.
+    // True while the GPI does not permit reading: inventory is stopped on purpose, which is not a fault.
+    private volatile boolean readingPaused = false;
+    private volatile boolean gpiEvent = false;       // set by the SDK's GPI event: read the input now
+    private boolean gpiUsable = false;               // the reader has the port and it answered at connect
+    private boolean gpoUsable = false;
+    private long gpiLastPollMs = 0;
+    private long gpiPendingSinceMs = 0;              // a changed state is being debounced since; 0 = none
+    private boolean gpiFailed = false;
+    private long gpoPulseUntilMs = 0;                // guarded by tagLock (set in handleRead)
+    private boolean gpoOn = false;
+    private long gpoRetryMs = 0;
+    private final AtomicLong statPulses = new AtomicLong();
 
     private volatile boolean isInventoryRunning = false;
     private volatile long inventoryStoppedAtMs = 0;
@@ -473,7 +528,7 @@ public class ZebraGate
 
     private boolean isReaderHealthy()
     {
-        return "CONNECTED".equals(this.readerState) && this.isInventoryRunning;
+        return "CONNECTED".equals(this.readerState) && (this.isInventoryRunning || this.readingPaused);
     }
 
     public ZebraGate(Config config)
@@ -828,6 +883,17 @@ public class ZebraGate
                     printMessage("WARNING: reader exception event: " + detail);
                 }
 
+                else if (type == STATUS_EVENT_TYPE.GPI_EVENT)
+                {
+                    if (e.StatusEventData.GPIEventData.getGPIPort() != config.gpiReadPort)
+                    {
+                        return;
+                    }
+                    gpiEvent = true;
+                    readWakeup.offer(Boolean.TRUE);
+                    return;   // the main loop logs what it does about it
+                }
+
                 printMessage("Status Notification: " + type + " isInventoryRunning: " + isInventoryRunning);
             }
             catch (Throwable t)
@@ -1023,6 +1089,7 @@ public class ZebraGate
         present = new TagState(tagId, seenMs, hostMs, antenna, count);
         this.presentTags.put(tagId, present);
         statArrives.incrementAndGet();
+        requestPulse(tagId, hostMs);
         if (anyWants(EV_ARRIVE))
         {
             // Arrive and depart of one pass share the resend window: the depart of a reported arrive is
@@ -1080,6 +1147,31 @@ public class ZebraGate
         return true;
     }
 
+    /**
+     * A new tag came into the field: GPO pulse. The pulse ends gpoTagPulseMs after the latest new tag, so
+     * a new tag during a pulse makes it longer. tag.resend.minSec applies to pulses too, separately
+     * from the events and the tag database. Caller holds tagLock.
+     */
+    private void requestPulse(String tagId, long nowMs)
+    {
+        if (config.gpoTagPort <= 0)
+        {
+            return;
+        }
+        long minMs = config.resendMinSec * 1000L;
+        if (minMs > 0)
+        {
+            Long prev = this.lastPulseMs.get(tagId);
+            if (prev != null && nowMs - prev < minMs)
+            {
+                return;
+            }
+            this.lastPulseMs.put(tagId, nowMs);
+        }
+        // From now, not from the batch time: a late batch still gives a full pulse.
+        this.gpoPulseUntilMs = System.currentTimeMillis() + config.gpoTagPulseMs;
+    }
+
     /** Forgets report times older than the resend window. Caller holds tagLock. */
     private void pruneResend(long nowMs)
     {
@@ -1089,7 +1181,7 @@ public class ZebraGate
         }
         this.lastResendPruneMs = nowMs;
         long minMs = config.resendMinSec * 1000L;
-        for (Map<String, Long> m : Arrays.asList(this.lastEventMs, this.lastDbMs))
+        for (Map<String, Long> m : Arrays.asList(this.lastEventMs, this.lastDbMs, this.lastPulseMs))
         {
             m.values().removeIf(v -> nowMs - v >= minMs);
         }
@@ -1229,6 +1321,7 @@ public class ZebraGate
                 }
             }
             this.nsHandle += System.nanoTime() - t2;
+            updateGpo(r);
             heartbeat("processTags");
             if (n < config.readBatch)
             {
@@ -2666,6 +2759,245 @@ public class ZebraGate
         this.inventoryStoppedAtMs = 0;
     }
 
+    // ------------------------------------------------------------------------------------------
+    // GPI (reading permitted) and GPO (new tag pulse). Main thread only.
+    // ------------------------------------------------------------------------------------------
+
+    /** After connect: GPO to idle, GPI enabled and its state read. Failures never prevent reading. */
+    private void setupGpio(RFIDReader r)
+    {
+        this.gpiUsable = false;
+        this.gpoUsable = false;
+        this.gpiEvent = false;
+        this.gpiFailed = false;
+        this.gpiPendingSinceMs = 0;
+        this.gpoOn = false;
+        this.gpoRetryMs = 0;
+        this.readingPaused = false;
+
+        if (config.gpoTagPort > 0)
+        {
+            try
+            {
+                int count = r.Config.GPO.getLength();
+                if (config.gpoTagPort > count)
+                {
+                    printMessage("WARNING: gpo.tag.port=" + config.gpoTagPort + " but the reader has " + count + " outputs, no pulses");
+                }
+                else
+                {
+                    setGpo(r, false);
+                    this.gpoUsable = true;
+                    printMessage("GPO " + config.gpoTagPort + ": " + config.gpoTagPulseMs + " ms pulse ("
+                        + (config.gpoTagHigh ? "high" : "low") + ") for a new tag");
+                }
+            }
+            catch (Throwable t)
+            {
+                printMessage("WARNING: GPO " + config.gpoTagPort + " can not be used, no pulses: " + describe(t));
+            }
+        }
+
+        if (config.gpiReadPort > 0)
+        {
+            try
+            {
+                int count = r.Config.GPI.getLength();
+                if (config.gpiReadPort > count)
+                {
+                    printMessage("WARNING: gpi.read.port=" + config.gpiReadPort + " but the reader has " + count
+                        + " inputs, reading is always permitted");
+                    return;
+                }
+                r.Config.GPI.enablePort(config.gpiReadPort, true);
+                r.Events.setGPIEvent(true);
+                Boolean permitted = readGpi(r);
+                for (int i = 0; permitted == null && i < 10; i++)
+                {
+                    Thread.sleep(100);   // the state can be unknown for a moment after enabling the port
+                    permitted = readGpi(r);
+                }
+                if (permitted == null)
+                {
+                    printMessage("WARNING: the reader does not know the state of GPI " + config.gpiReadPort
+                        + ", reading is always permitted");
+                    return;
+                }
+                this.gpiUsable = true;
+                this.gpiLastPollMs = System.currentTimeMillis();
+                this.readingPaused = !permitted;
+                printMessage("GPI " + config.gpiReadPort + " permits reading when " + (config.gpiReadHigh ? "high" : "low")
+                    + "; now " + (permitted == config.gpiReadHigh ? "high" : "low") + ", reading "
+                    + (permitted ? "permitted" : "NOT permitted"));
+            }
+            catch (Throwable t)
+            {
+                printMessage("WARNING: GPI " + config.gpiReadPort + " can not be used, reading is always permitted: " + describe(t));
+            }
+        }
+    }
+
+    private static String describe(Throwable t)
+    {
+        if (t instanceof OperationFailureException)
+        {
+            OperationFailureException e = (OperationFailureException) t;
+            return e.getStatusDescription() + " " + e.getVendorMessage();
+        }
+        if (t instanceof InvalidUsageException)
+        {
+            InvalidUsageException e = (InvalidUsageException) t;
+            return e.getInfo() + " " + e.getVendorMessage();
+        }
+        return String.valueOf(t);
+    }
+
+    /** True = the input permits reading, false = it does not, null = the reader does not know the state. */
+    private Boolean readGpi(RFIDReader r) throws InvalidUsageException, OperationFailureException
+    {
+        GPI_PORT_STATE st = r.Config.GPI.getPortState(config.gpiReadPort);
+        if (st == GPI_PORT_STATE.GPI_PORT_STATE_HIGH)
+        {
+            return config.gpiReadHigh;
+        }
+        if (st == GPI_PORT_STATE.GPI_PORT_STATE_LOW)
+        {
+            return !config.gpiReadHigh;
+        }
+        return null;
+    }
+
+    /**
+     * Follows the GPI: stops inventory when it no longer permits reading, starts it when it does. If the
+     * state can not be read the last known state stays; a lost reader is found by checkReader.
+     * An exception from stopping or starting inventory is a reader fault and ends the main loop.
+     */
+    private void updateGpi(RFIDReader r) throws InvalidUsageException, OperationFailureException, InterruptedException
+    {
+        long now = System.currentTimeMillis();
+        if (!this.gpiUsable || (!this.gpiEvent && this.gpiPendingSinceMs == 0 && now - this.gpiLastPollMs < GPI_POLL_MS))
+        {
+            return;
+        }
+        this.gpiEvent = false;
+        this.gpiLastPollMs = now;
+        Boolean permitted = null;
+        String problem = "state unknown";
+        try
+        {
+            permitted = readGpi(r);
+        }
+        catch (Throwable t)
+        {
+            problem = describe(t);
+        }
+        if (permitted == null)
+        {
+            this.gpiPendingSinceMs = 0;
+            if (!this.gpiFailed)
+            {
+                this.gpiFailed = true;
+                printMessage("WARNING: GPI " + config.gpiReadPort + " could not be read (" + problem + "), reading stays "
+                    + (this.readingPaused ? "stopped" : "on"));
+            }
+            return;
+        }
+        this.gpiFailed = false;
+        if (permitted == !this.readingPaused)
+        {
+            this.gpiPendingSinceMs = 0;
+            return;
+        }
+        if (this.gpiPendingSinceMs == 0)
+        {
+            this.gpiPendingSinceMs = now;
+            return;
+        }
+        if (now - this.gpiPendingSinceMs < GPI_DEBOUNCE_MS)
+        {
+            return;
+        }
+        this.gpiPendingSinceMs = 0;
+        if (permitted)
+        {
+            printMessage("GPI " + config.gpiReadPort + " permits reading: starting inventory");
+            startInventory(r);
+            this.readingPaused = false;
+        }
+        else
+        {
+            printMessage("GPI " + config.gpiReadPort + " does not permit reading: stopping inventory (client connections stay open)");
+            this.readingPaused = true;
+            if (this.isInventoryRunning)
+            {
+                processTags(r);   // the SDK may drop reads not yet fetched when inventory stops
+                r.Actions.Inventory.stop();
+                // Wait for the reader's stop event, so that a quick restart does not meet a running inventory.
+                long until = System.currentTimeMillis() + 2000;
+                while (this.isInventoryRunning && System.currentTimeMillis() < until)
+                {
+                    Thread.sleep(20);
+                }
+                this.isInventoryRunning = false;
+            }
+        }
+    }
+
+    private void setGpo(RFIDReader r, boolean on) throws InvalidUsageException, OperationFailureException
+    {
+        r.Config.GPO.setPortState(config.gpoTagPort, on == config.gpoTagHigh ? GPO_PORT_STATE.TRUE : GPO_PORT_STATE.FALSE);
+    }
+
+    /** Switches the GPO on or off as the pulse asked by handleRead requires. */
+    private void updateGpo(RFIDReader r)
+    {
+        if (!this.gpoUsable)
+        {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long until;
+        synchronized (this.tagLock)
+        {
+            until = this.gpoPulseUntilMs;
+        }
+        boolean on = now < until;
+        if (on == this.gpoOn || now < this.gpoRetryMs)
+        {
+            return;
+        }
+        try
+        {
+            setGpo(r, on);
+            this.gpoOn = on;
+            this.gpoRetryMs = 0;
+            if (on)
+            {
+                statPulses.incrementAndGet();
+            }
+        }
+        catch (Throwable t)
+        {
+            this.gpoRetryMs = now + 1000;
+            printMessage("WARNING: GPO " + config.gpoTagPort + " could not be set " + (on ? "on" : "off")
+                + " (retry in 1 s): " + describe(t));
+        }
+    }
+
+    /** How long the main loop may wait: shorter when a pulse is about to end or a GPI change is debounced. */
+    private long loopWaitMs()
+    {
+        long wait = this.gpiPendingSinceMs != 0 ? GPI_DEBOUNCE_MS : LOOP_INTERVAL_MS;
+        if (this.gpoOn)
+        {
+            synchronized (this.tagLock)
+            {
+                wait = Math.min(wait, this.gpoPulseUntilMs - System.currentTimeMillis());
+            }
+        }
+        return Math.max(1, wait);
+    }
+
     /** Disconnects without ever blocking the main thread for more than 10 seconds. */
     private void safeDisconnect(final RFIDReader r)
     {
@@ -2691,6 +3023,19 @@ public class ZebraGate
                 catch (Throwable e)
                 {
                     printMessage("removeEventsListener failed: " + e);
+                }
+
+                try
+                {
+                    // Do not leave the output on.
+                    if (gpoOn && r.isConnected())
+                    {
+                        setGpo(r, false);
+                    }
+                }
+                catch (Throwable e)
+                {
+                    printMessage("GPO off failed: " + describe(e));
                 }
 
                 try
@@ -2752,7 +3097,7 @@ public class ZebraGate
             RADIO_POWER_STATE st = r.Config.getRadioPowerState();
             long ms = System.currentTimeMillis() - t0;
             this.noReadProbes++;
-            if (st == RADIO_POWER_STATE.OFF)
+            if (st == RADIO_POWER_STATE.OFF && !this.readingPaused)
             {
                 return "no reads and the reader's radio is off";
             }
@@ -2760,7 +3105,7 @@ public class ZebraGate
             {
                 printMessage("No reads for " + ((System.currentTimeMillis() - this.lastReaderReadMs) / 1000)
                     + " s; reader answers (" + ms + " ms), radio " + st + ", inventory "
-                    + (this.isInventoryRunning ? "running" : "stopped") + " - not restarting (probe "
+                    + inventoryText() + " - not restarting (probe "
                     + this.noReadProbes + ")");
             }
             return null;
@@ -2797,7 +3142,7 @@ public class ZebraGate
             return "reader reports not connected";
         }
 
-        if (!this.isInventoryRunning)
+        if (!this.isInventoryRunning && !this.readingPaused)
         {
             long stoppedFor = System.currentTimeMillis() - this.inventoryStoppedAtMs;
 
@@ -2820,6 +3165,11 @@ public class ZebraGate
         }
 
         return null;
+    }
+
+    private String inventoryText()
+    {
+        return this.readingPaused ? "paused(GPI " + config.gpiReadPort + ")" : this.isInventoryRunning ? "running" : "stopped";
     }
 
     private void logStatus()
@@ -2856,7 +3206,8 @@ public class ZebraGate
         long delay = this.maxDelayMs;
         int batch = this.maxBatch;
         printMessage("STATUS reader=" + this.readerState
-            + " inventory=" + (this.isInventoryRunning ? "running" : "stopped")
+            + " inventory=" + inventoryText()
+            + " gpoPulses=" + statPulses.get()
             + " eventClients=" + eventClients
             + " commandClients=" + commandClients
             + " reads=" + statReads.get()
@@ -2902,7 +3253,11 @@ public class ZebraGate
             {
                 r = connectReader();
                 this.reader = r;
-                startInventory(r);
+                setupGpio(r);
+                if (!this.readingPaused)
+                {
+                    startInventory(r);
+                }
 
                 this.readerState = "CONNECTED";
                 this.readerDown = false;
@@ -2910,7 +3265,8 @@ public class ZebraGate
                 this.operatorRetry = false;
                 this.settingsReconnect = false;
                 this.downReason = "";
-                printMessage("Reader connected and inventory started. Host: " + config.hostIp + ":" + config.hostPort);
+                printMessage("Reader connected and inventory "
+                    + (this.readingPaused ? "waiting for GPI " + config.gpiReadPort : "started") + ". Host: " + config.hostIp + ":" + config.hostPort);
                 backoffMs = RECONNECT_MIN_MS;
 
                 long lastWatchdogMs = System.currentTimeMillis();
@@ -2920,11 +3276,13 @@ public class ZebraGate
                 {
                     heartbeat("loop");
                     // Wake up on a read notification, or at least every LOOP_INTERVAL_MS for departs.
-                    readWakeup.poll(LOOP_INTERVAL_MS, TimeUnit.MILLISECONDS);
+                    readWakeup.poll(loopWaitMs(), TimeUnit.MILLISECONDS);
 
+                    updateGpi(r);
                     processTags(r);
+                    updateGpo(r);
                     SocketCleanUp();
-                    if (config.autoRestart && config.noReadReconnectSec > 0 && !this.reconnectRequested
+                    if (config.autoRestart && config.noReadReconnectSec > 0 && !this.reconnectRequested && !this.readingPaused
                         && System.currentTimeMillis() - this.lastReaderReadMs >= config.noReadReconnectSec * 1000L)
                     {
                         this.reconnectReason = "no reads for " + config.noReadReconnectSec + " s (reader.noReadReconnectSec)";
@@ -2997,6 +3355,7 @@ public class ZebraGate
             }
 
             this.reader = null;
+            this.readingPaused = false;
             boolean byOperator = this.settingsReconnect && this.lastProblem.equals("reader settings changed by a client");
             this.settingsReconnect = false;
             if (!config.autoRestart && this.everConnected && !byOperator && running)
@@ -3066,7 +3425,7 @@ public class ZebraGate
 
         this.readerState = "CONNECTED";
         this.isInventoryRunning = true;
-        printMessage("SIMULATION: no reader, " + ids.length + " simulated tags");
+        printMessage("SIMULATION: no reader, " + ids.length + " simulated tags; GPI and GPO not used");
 
         while (running)
         {
