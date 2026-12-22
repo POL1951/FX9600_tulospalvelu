@@ -282,7 +282,7 @@ public class ZebraGate
         return readerMs - nowMs <= READER_TIME_MAX_AHEAD_MS && nowMs - readerMs <= READER_TIME_MAX_LAG_MS;
     }
 
-    static final String VERSION = "3.0.19";
+    static final String VERSION = "3.0.20";
 
     // GPI: polled this often besides the GPI events; a new state must hold this long before it is used.
     private static final long GPI_POLL_MS = 2000;
@@ -3837,6 +3837,13 @@ public class ZebraGate
     {
         long backoffMs = RECONNECT_MIN_MS;
         long lastStatusMs = 0;
+        int staleConnectionTries = 0;
+
+        if (!config.hostIp.startsWith("127.") && !config.hostIp.equalsIgnoreCase("localhost"))
+        {
+            printMessage("WARNING: host.ip=" + config.hostIp + " is a LAN address: reading stops when the reader's network"
+                + " cable is out. On the reader use host.ip=127.0.0.1");
+        }
 
         while (running)
         {
@@ -3954,6 +3961,25 @@ public class ZebraGate
             this.readingPaused = false;
             boolean byOperator = this.settingsReconnect && this.lastProblem.equals("reader settings changed by a client");
             this.settingsReconnect = false;
+            if (!config.autoRestart && this.everConnected && r == null && running
+                && this.lastProblem.toLowerCase(Locale.ROOT).contains("already exists") && staleConnectionTries < 10)
+            {
+                // The operator asked for this attempt, but the reader has not yet noticed that the old LLRP
+                // connection is dead (seen 2026-12-22 after a cable break). Finish the attempt: try for about 10 s.
+                staleConnectionTries++;
+                printMessage("The reader still holds the old connection, trying again in 1 s (" + staleConnectionTries + "/10)");
+                heartbeat("stale connection");
+                try
+                {
+                    Thread.sleep(1000);
+                }
+                catch (InterruptedException e)
+                {
+                    // try at once
+                }
+                continue;
+            }
+            staleConnectionTries = 0;
             if (!config.autoRestart && this.everConnected && !byOperator && running)
             {
                 // No automatic restart: stay disconnected until the operator opens the connection again.

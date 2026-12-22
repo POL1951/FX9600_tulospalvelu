@@ -35,8 +35,8 @@ kuin FX9500:n kanssa.
 
 ## Lataus
 
-Uusin versio (3.0.19) kansiossa [`dist/`](dist/):
-- [ZebraGate_3.0.19.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.19.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
+Uusin versio (3.0.20) kansiossa [`dist/`](dist/):
+- [ZebraGate_3.0.20.deb](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate_3.0.20.deb): asennuspaketti lukijaan (jar, config ja start/stop-skriptit)
 - [ZebraGate.jar](https://github.com/POL1951/FX9600_tulospalvelu/raw/main/dist/ZebraGate.jar): pelkkä ohjelma (esim. simulaatioon PC:llä tai käsin vaihtoon `/apps/ZebraGate.jar`)
 
 ## Asennus lukijaan
@@ -76,7 +76,7 @@ voimaan heti.
 
 | Asetus | Oletus | Selitys |
 |---|---|---|
-| `host.ip` | 192.168.0.88 | Lukijan oma IP-osoite |
+| `host.ip` | 127.0.0.1 | Lukijan sisäinen osoite. Älä käytä lukijan LAN-osoitetta: luenta pysähtyisi, kun verkkokaapeli irtoaa |
 | `tag.depart.timeoutMs` | 2000 | Depart, kun tunnistetta ei ole luettu näin moneen ms:iin |
 | `tag.resend.minSec` | 0 | Sama tunniste ilmoitetaan uudelleen vasta näin monen sekunnin päästä (0 = joka ohitus) |
 | `antennas.mux_sequence` | (kaikki) | Käytettävät antennit, esim. `1 2` |
@@ -169,9 +169,9 @@ käyttöön yhdistettäessä. Se on operaattorin oma toimenpide, ei automaattine
 ZebraGate yrittää yhdistää lukijaan, kunnes se onnistuu (lukija voi vielä olla käynnistymässä); sillä
 välin tulospalvelun yhteydet hylätään.
 
-## Jos verkko katkeaa lukijan ja PC:n väliltä (3.0.19)
+## Jos verkko katkeaa lukijan ja PC:n väliltä (3.0.20)
 
-Luenta jatkuu, ja tulospalvelulle menevät depart-tapahtumat säilytetään lukijan muistissa, kunnes PC on
+Luenta jatkuu, kun `host.ip=127.0.0.1` (oletus 3.0.20:stä alkaen; tarkista, ettei `/apps/ZebraGate.settings` aseta muuta), ja tulospalvelulle menevät depart-tapahtumat säilytetään lukijan muistissa, kunnes PC on
 kuitannut ne vastaanotetuiksi. Tapahtumissa on alkuperäinen lukuaika.
 
 - **Yhteys säilyy katkon yli:** odottavat tapahtumat lähtevät samaan yhteyteen, eikä tulospalvelua tarvitse

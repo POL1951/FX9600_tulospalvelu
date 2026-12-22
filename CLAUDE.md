@@ -112,7 +112,12 @@ Protocol (from a Wireshark capture of the results software against a real FX9500
   older than its registration), 2 s after registering because info.time= comes first. A normal close (reset, nothing
   waiting) keeps nothing. `event.keep.maxMin` 120, `event.keep.maxEvents` 20000, memory only. ZebraGate cannot
   connect to the PC: if the connection is gone, the results software must reopen it. Tested with sim.tags and iptables
-  only, NOT on the reader. Open: does LLRP to host.ip survive when the reader's own cable is out?
+  only.
+- 3.0.19 on the reader: with the cable out LLRP to host.ip=192.168.0.88 (the reader's LAN address) died
+  (CONNECTION_LOST), so reading stopped (state LOST) and there was nothing to keep. 3.0.20: host.ip=127.0.0.1 by default
+  (Zebra's RFIDSample4App does the same), warning for a LAN address. The first operator retry got "Connection
+  Already exists" (the reader still held the dead connection): such an attempt is now repeated for about 10 s. Not yet
+  tested on the reader.
 - Depart: a tag departs `tag.depart.timeoutMs` (default 2000, FX9500 ~2 s) after its last read. The main
   loop runs at least every 100 ms.
 
@@ -129,7 +134,7 @@ j.bat    # java -cp lib\Symbol.RFID.API3.jar;. ZebraGate
 Run on a PC without a reader: set `sim.tags=0x...,0x...` and `log.dir=.` in a copy of the config and run
 `java -jar ZebraGate.jar my.config`; simulated tags come and go, so the results software can be tested.
 
-Package: userAppPackageBuilder with `package_input_3.0.19.txt` (folder `package_input_3.0.19`: jar, config,
+Package: userAppPackageBuilder with `package_input_3.0.20.txt` (folder `package_input_3.0.20`: jar, config,
 start/stop scripts with LF line endings). Test reader 192.168.0.88.
 
 ## Architecture
