@@ -119,6 +119,15 @@ tag.resend.minSec=30
 **GPI 1 sallii lukemisen.** FX9600:n tulossa on sisäinen ylösveto: auki oleva tulo on `high`, GPIO-maahan
 kytketty `low`. Tuloon ei saa kytkeä +24 V:a.
 
+FX9600:n GPIO-liittimen nastat (Zebra FX Series Integration Guide, taulukko 18, s. 188–189):
+
+| Nasta | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Signaali | +24 V | GND | GPO 1 | GPO 2 | GPO 3 | GPO 4 | GND | **GPI 1** | GPI 2 | GPI 3 | GPI 4 | GND |
+
+Lukuluvan kytkin tulee siis nastojen 8 (GPI 1) ja 12 (GND) väliin. Jos kytkin on toisessa tulossa, vaihda
+`gpi.read.port` (esim. nasta 9 = `gpi.read.port=2`).
+
 | `gpi.read.state` | Kosketin auki / ei kytkentää | Kosketin kiinni (maahan) |
 |---|---|---|
 | `high` (oletus) | luetaan | ei lueta |
